@@ -23,7 +23,7 @@ it.each(['[sent #reply]', '[draft discarded]', '[send failed]'])(
       persona.attach(makeFakeHarnessApi({
         injectExternal: text => { external.push(text); },
         toolsTagged: tag => new Set(tag === 'speak' ? ['qq_draft', 'qq_confirm'] : []),
-        sessionInfo: id => ({ id, running: 0, snapshot: null, estTokens, hardTokens: null }),
+        sessionInfo: id => ({ id, running: 0, snapshot: null, estTokens, hardTokens: null, openingTokens: null }),
         requestContextHandoff: () => { handoffs++; return true; },
       }));
       const at = (seconds: number) => new Date(Date.UTC(2026, 9, 14, 11, 22, seconds));
@@ -80,7 +80,7 @@ it('resets the pressure warning and split point when the session is cleared', as
     let handoffs = 0;
     persona.attach(makeFakeHarnessApi({
       injectInternal: (text, kind) => { if (kind === 'notice') notices.push(text); },
-      sessionInfo: id => ({ id, running: 0, snapshot: null, estTokens: 9000, hardTokens: null }),
+      sessionInfo: id => ({ id, running: 0, snapshot: null, estTokens: 9000, hardTokens: null, openingTokens: null }),
       requestContextHandoff: () => { handoffs++; return true; },
     }));
     const state = persona as unknown as { pressureSplitAt: number | null };

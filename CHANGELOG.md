@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.4 - 2026-12-16
+
+- 扩展自行解析 QQ 群聊和私聊地址，兼容限制扩展导入内建 World 文件的 Cortico 版本。已有会话历史和配置无需迁移。
+
 ## 0.8.3 - 2026-11-10
 
 - QQ 发言审核按目标群聊或私聊读取最近对话；确认发送成功的发言记入对应会话。支持内建 QQ、cortico-world-qq-promax-kpect、cortico-world-qq-final 和 cortico-world-astrbot。

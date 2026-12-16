@@ -550,12 +550,14 @@ it('keeps QQ bridge group history separate and uses the delivered AstrBot chat f
   } as EventEnvelope);
   try {
     await persona.onDelivery({ events: [event(1, 'astrbot', { kind: 'group', id: 'A' }),
-      event(2, 'qqbot', 'group:42'), event(3, 'qqbot', 'private:42')] });
+      event(2, 'qqbot', ' GROUP:0042 '), event(3, 'qqbot', 'private:42'),
+      event(4, 'qqbot', 'group:42x')] });
     const tool = persona.declareSessions().find(s => s.id === 'main')!.tools().find(t => t.name === 'astrbot_send_message')!;
     expect(tool.tags).toContain('speak');
     await tool.handler({ text: 'reply' }, { role: 'main', log: nullLogger() });
     const { scenes } = JSON.parse(readFileSync(join(memoryDir, 'state/appraisal-history.json'), 'utf8'));
     expect(scenes['astrbot:group:A'].map((m: { text: string }) => m.text)).toEqual(['incoming', 'reply']);
+    expect(Object.keys(scenes).filter(key => key.startsWith('qqbot:')).sort()).toEqual(['qqbot:group:42', 'qqbot:private:42']);
     for (const key of ['qqbot:group:42', 'qqbot:private:42']) {
       expect(scenes[key]).toEqual([expect.objectContaining({ role: 'external', messageId: '123' })]);
     }

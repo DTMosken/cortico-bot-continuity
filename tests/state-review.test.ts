@@ -74,7 +74,7 @@ it('provides main tool evidence through remote privacy and drops evidence remove
   } }); closers.push(() => appraiser.dispose());
   let snapshot = [functionCall('read', 'lookup', JSON.stringify({ userId: '123456789012' })), functionResult('read', '123456789012 reported 12 items.')];
   const core = makeFakeHarnessApi({ toolsTagged: tag => new Set(tag === 'flow' ? ['state_review_resolve'] : tag === 'read' ? ['lookup'] : tag === 'write' ? ['write_file'] : []) });
-  core.sessionInfo = id => ({ id, running: 0, snapshot, estTokens: 0, hardTokens: 1000 });
+  core.sessionInfo = id => ({ id, running: 0, snapshot, estTokens: 0, hardTokens: 1000, openingTokens: null });
   const review = new StateReview({ memory: f.memory, appraiser, core: () => core, enabled: () => true, readOverride: () => null, speechContext: () => ({ recentDialogue: [] }) });
   const tool = review.wrap(workspaceTools({ memory: f.memory, writeGuard: () => null, readOverride: () => null, prefixResidentFiles: () => [] }), 'main').find(tool => tool.name === 'write_file')!;
   await tool.handler({ path: 'note/evidence.md', content: 'Observed 12 items.' }, { role: 'main', log: nullLogger() });
@@ -106,7 +106,7 @@ it.each(['write', 'speak', 'act'] as const)('uses delivered chat evidence for %s
   } }); closers.push(() => appraiser.dispose());
   const core = makeFakeHarnessApi({ toolsTagged: category => new Set(category === 'flow' ? ['state_review_resolve']
     : category === tag ? [tag === 'write' ? 'write_file' : 'submit_claim'] : []) });
-  core.sessionInfo = id => ({ id, running: 0, snapshot, estTokens: 0, hardTokens: 1000 });
+  core.sessionInfo = id => ({ id, running: 0, snapshot, estTokens: 0, hardTokens: 1000, openingTokens: null });
   const review = new StateReview({ memory: f.memory, appraiser, core: () => core, enabled: () => true, readOverride: () => null, speechContext: () => ({ recentDialogue: [] }) });
   const submitted: unknown[] = [];
   const effect: ToolDef = { name: 'submit_claim', description: 'Submit an attributed claim.', tags: [tag], parameters: {},
