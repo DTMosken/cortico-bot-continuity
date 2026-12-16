@@ -1,14 +1,13 @@
 import { resolve } from 'node:path';
 
 import type { BotDefinition, BotParts, WebUiContribution } from 'cortico/bot.ts';
-import type { World, ModelSpec } from 'cortico/core/types.ts';
+import type { CoreConfig, World, ModelSpec } from 'cortico/core/types.ts';
 import type { LoadedConfig } from 'cortico/deploy.ts';
 import { CORE_DEFAULTS } from 'cortico/core/config.ts';
-import type { WorldDeclaration } from 'cortico/world.ts';
+import { describeTools, type WorldDeclaration, type WorldSection } from 'cortico/world.ts';
 import type { WebAppCheckpointDeps } from 'cortico/web/server.ts';
 
 import { ContinuityPersona } from './persona/index.ts';
-import { describeTools } from 'cortico/world.ts';
 import { WORKSPACE_TOOL_DECLS } from './base/persona/workspaceTools.ts';
 import { BLOB_TOOL_DECLS } from './base/persona/blobs.ts';
 import { BASE_TOOL_DECLS } from './base/persona/persona.ts';
@@ -26,13 +25,36 @@ import { AUTHOR_OPERATOR } from './base/persona/workspaceGit.ts';
 import { jevSource, PERSONA_DEFAULTS } from './persona/config.ts';
 import type { PersonaConfig } from './persona/config.ts';
 
-import { type QQConfigSection } from 'cortico/worlds/qq/config.ts';
-import type { ConsoleConfigSection } from 'cortico/worlds/console/config.ts';
-import type { ConsoleWorld } from 'cortico/worlds/console/world.ts';
-import { type WebSearchConfigSection } from 'cortico/worlds/websearch/config.ts';
-import type { CoreConfig } from 'cortico/core/types.ts';
+/** 保留 BotConfig 对外公开的配置字段，默认值和校验由各 World 提供。 */
+export interface QQConfigSection extends WorldSection {
+  wsUrl: string;
+  groups: { id: number; enabled: boolean }[];
+  privates: { id: number; enabled: boolean }[];
+  token: string;
+  vision: {
+    enabled: boolean;
+    baseUrl: string;
+    model: string;
+    defaultPrompt: string;
+    maxTokens: number;
+    timeoutMs: number;
+    sessionMaxMessages: number;
+    concurrency: number;
+    maxImageBytes: number;
+    dedupPrecheckMs: number;
+  };
+}
 
-export type { QQConfigSection, WebSearchConfigSection };
+export interface WebSearchConfigSection extends WorldSection {
+  provider: 'brave' | 'deepseek';
+  braveBaseUrl: string;
+  deepseekBaseUrl: string;
+  country: string;
+  searchLang: string;
+  uiLang: string;
+  safesearch: 'off' | 'moderate' | 'strict';
+  timeoutMs: number;
+}
 
 /**
  * 部署级配置组合 CoreConfig 与Persona及各挂载 World 的配置声明。
@@ -50,7 +72,7 @@ export interface BotConfig extends CoreConfig {
   subagents?: PersonaConfig['subagents'];
   worlds: {
     qq: QQConfigSection;
-    console: ConsoleConfigSection;
+    console: WorldSection & { pin: string };
     websearch: WebSearchConfigSection;
   };
 }
@@ -136,7 +158,10 @@ function webUiContribution(loaded: LoadedConfig<BotConfig>, p: WebUiParts): WebU
   const { persona, worlds } = p;
   // 梦在 core attach 后创建;控制台通过闭包延迟取值。
   const dream = () => persona.dream;
-  const chatConsole = (): ConsoleWorld | undefined => worlds.find((m) => m.id === 'console') as ConsoleWorld | undefined;
+  const consoleOnline = (): number => {
+    const world = worlds.find((m) => m.id === 'console');
+    return world && 'onlineCount' in world && typeof world.onlineCount === 'function' ? world.onlineCount() : 0;
+  };
 
   // 各 World 的环境提示词由 World 自报(webUi().promptDocs);这里只声明Persona自己那份。
   const promptDocs = [{
@@ -203,7 +228,7 @@ function webUiContribution(loaded: LoadedConfig<BotConfig>, p: WebUiParts): WebU
     status: () => ({
       // 「梦」是人格概念,框架不认识它:自报成一枚通用筹码,状态条照文本画。
       chips: dream().getStatus().dreaming ? [{ label: '梦中', tone: 'accent' }] : [],
-      consoleOnline: chatConsole()?.onlineCount() ?? 0,
+      consoleOnline: consoleOnline(),
       memo: { residentCap: cfg.memo.residentCap, activeCap: cfg.memo.activeCap },
       // Persona的阶段预算与软预警线(终端页上下文圈的分母与黄线);计数与物理上限由 core 报
       context: {
