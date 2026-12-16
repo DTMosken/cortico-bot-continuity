@@ -6,6 +6,13 @@ export const QQ_SPEECH: Record<string, Record<string, QqSpeech>> = {
   astrbot: { astrbot_send_message: { source: 'astrbot', mode: 'send' } },
 };
 
+export function parseConversationAddress(raw: unknown): { kind: 'group' | 'private'; id: number } | null {
+  if (typeof raw !== 'string') return null;
+  const match = /^(group|private):(\d+)$/i.exec(raw.trim());
+  if (!match) return null;
+  return { kind: match[1].toLowerCase() === 'group' ? 'group' : 'private', id: Number(match[2]) };
+}
+
 export function sentReceipt(source: QqSpeech['source'], output: string): boolean {
   switch (source) {
     case 'qq': return /^\[sent(?: #[^ ]+)? → /u.test(output);

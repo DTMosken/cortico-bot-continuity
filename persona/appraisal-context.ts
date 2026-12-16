@@ -1,4 +1,4 @@
-import { parseConversationAddress } from 'cortico/worlds/qq/conversation.ts';
+import { parseConversationAddress } from './qq-speech.ts';
 import { renameSync, writeFileSync } from 'node:fs';
 import { readTextFile } from 'cortico/core/util.ts';
 import { join } from 'node:path';
