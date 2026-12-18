@@ -2,8 +2,6 @@
  * MEMORY 0–4 模板变量：工作区目录、WORLDVIEW 与人物索引、memo 内容与清单、近期梦摘要、时间。
  * 引导语和空态由 MEMORY.md 模板提供。
  */
-import { readdirSync, statSync, existsSync } from 'node:fs';
-import { join } from 'node:path';
 import type { MemoryAssemblyContext, PromptVarDecl } from 'cortico/core/types.ts';
 import { nowIso } from 'cortico/core/util.ts';
 import type { GitWorkspaceMemory } from '../base/persona/memory.ts';
@@ -26,12 +24,8 @@ export const MEMORY_VAR_DECLS: readonly PromptVarDecl[] = [
 ];
 
 /** external/qq/images/ 里最近的文件名,按mtime倒序取前n个(表情包库最近摘要用) */
-function recentImageNames(memoryDir: string, n = 5): string[] {
-  const dir = join(memoryDir, 'external', 'qq', 'images');
-  if (!existsSync(dir)) return [];
-  return readdirSync(dir, { withFileTypes: true })
-    .filter((e) => e.isFile() && !e.name.startsWith('.') && !e.name.includes('.tmp-'))
-    .map((e) => ({ name: e.name, mtime: statSync(join(dir, e.name)).mtimeMs }))
+function recentImageNames(ws: GitWorkspaceMemory, n = 5): string[] {
+  return ws.listFileTimes('external/qq/images')
     .sort((a, b) => b.mtime - a.mtime)
     .slice(0, n)
     .map((e) => e.name);
@@ -63,7 +57,7 @@ export function memoryVars(
   return {
     'memory.tree': ws.treeShallow(),
     'memory.playbooks': playbook.map((n) => `- ${n}`).join('\n'),
-    'memory.images': recentImageNames(ws.memoryDir, 5).map((n) => `- ${n}`).join('\n'),
+    'memory.images': recentImageNames(ws).map((n) => `- ${n}`).join('\n'),
     'memory.worldview': worldview,
     'memory.roster': buildRoster(ws.memoryDir),
     'memory.memoResident': residents.join('\n'),

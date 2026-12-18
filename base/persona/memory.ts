@@ -154,6 +154,15 @@ function fileFacts(size: number, mtimeMs: number): string {
   return `(${formatSize(size)}, ${nowIso(SYSTEM_TIMEZONE, new Date(mtimeMs)).slice(0, 10)})`;
 }
 
+/** 已列出的条目可能在读属性或进入子目录之前消失。 */
+function ifPresent<T>(read: () => T): T | undefined {
+  try {
+    return read();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+
 /** 一个目录的清单行。`full` 为假时只取前 `LIST_DIR_CAP` 项,末尾补一行"共几项、怎么看全"。 */
 function listDirLines(abs: string, prefix: string, full: boolean): string[] {
   const names = readdirSync(abs).sort().filter(visibleEntry);
@@ -162,9 +171,9 @@ function listDirLines(abs: string, prefix: string, full: boolean): string[] {
   for (const name of shown) {
     const child = join(abs, name);
     const rel = prefix ? `${prefix}/${name}` : name;
-    const st = lstatSync(child);
-    if (st.isSymbolicLink()) continue;
-    if (st.isDirectory()) out.push(...listDirLines(child, rel, false));
+    const st = ifPresent(() => lstatSync(child));
+    if (!st || st.isSymbolicLink()) continue;
+    if (st.isDirectory()) out.push(...(ifPresent(() => listDirLines(child, rel, false)) ?? []));
     else out.push(`${rel} ${fileFacts(st.size, st.mtimeMs)}`);
   }
   if (names.length > shown.length) {
@@ -180,9 +189,9 @@ function walkFilesAbs(dir: string, prefix: string): string[] {
     if (!visibleEntry(name)) continue;
     const abs = join(dir, name);
     const rel = prefix ? `${prefix}/${name}` : name;
-    const st = lstatSync(abs);
-    if (st.isSymbolicLink()) continue;
-    if (st.isDirectory()) out.push(...walkFilesAbs(abs, rel));
+    const st = ifPresent(() => lstatSync(abs));
+    if (!st || st.isSymbolicLink()) continue;
+    if (st.isDirectory()) out.push(...(ifPresent(() => walkFilesAbs(abs, rel)) ?? []));
     else out.push(rel);
   }
   return out;
@@ -483,6 +492,16 @@ export class GitWorkspaceMemory {
       .map((e) => (e.isDirectory() ? `${e.name}/` : e.name));
   }
 
+  /** 前缀用的单层文件清单，目录不存在时为空。 */
+  listFileTimes(relDir: string): Array<{ name: string; mtime: number }> {
+    const dir = this.resolveSafe(relDir);
+    const names = ifPresent(() => readdirSync(dir)) ?? [];
+    return names.filter(visibleEntry).flatMap(name => {
+      const st = ifPresent(() => lstatSync(join(dir, name)));
+      return st?.isFile() ? [{ name, mtime: st.mtimeMs }] : [];
+    });
+  }
+
   /** `rel` 之下每一个文件的工作区相对路径(含 `rel` 前缀);点开头的、临时文件和链接跳过。 */
   walkFiles(rel = ''): string[] {
     const abs = this.insideWorkspace(rel || '.');
@@ -544,7 +563,10 @@ export class GitWorkspaceMemory {
     const re = globToRegExp(pattern.startsWith('**/') ? pattern : `**/${pattern}`);
     return this.walkFiles(dir)
       .filter((f) => re.test(f))
-      .map((f) => ({ f, mtime: statSync(join(this.memoryDir, f)).mtimeMs }))
+      .flatMap(f => {
+        const st = ifPresent(() => lstatSync(join(this.memoryDir, f)));
+        return st?.isFile() ? [{ f, mtime: st.mtimeMs }] : [];
+      })
       .sort((a, b) => b.mtime - a.mtime)
       .map((x) => x.f);
   }
