@@ -7,7 +7,7 @@ import type { CoreConfig } from 'cortico/core/types.ts';
 import type { EventEnvelope, OutputTap, World } from 'cortico/core/types.ts';
 import type { StreamEvent } from 'cortico/protocol/open-responses/index.ts';
 import { nullLogger } from 'cortico/core/util.ts';
-import { dryMountBot } from 'cortico/extensions/dry-mount.ts';
+import { dryMountBot, fakeLoadedConfig } from 'cortico/extensions/dry-mount.ts';
 import { functionCall, functionResult, message } from 'cortico/protocol/open-responses/context.ts';
 import { HANDOFF_NOTE_TYPE } from '../base/persona/handoffNote.ts';
 import definition from '../index.ts';
@@ -42,6 +42,38 @@ describe('continuity bot', () => {
         packageDir: join(import.meta.dirname, '..'),
       });
       expect(report.failures).toEqual([]);
+    } finally {
+      rmSync(scratchDir, { recursive: true, force: true });
+    }
+  });
+
+  it('reports the current Console connection count across World changes', async () => {
+    const scratchDir = mkdtempSync(join(tmpdir(), 'continuity-console-'));
+    try {
+      const config = definition.defaults();
+      const loaded = fakeLoadedConfig(config, { scratchDir, packageDir: join(import.meta.dirname, '..') });
+      const worlds: World[] = [];
+      const parts = definition.build({ ...loaded, config }, worlds);
+      try {
+        parts.persona.attach(makeFakeHarnessApi());
+        const count = () => parts.webUi!.status!().consoleOnline;
+        const world: World = {
+          id: 'console', tools: () => [], envPromptVars: () => null,
+          async start() {}, async stop() {},
+        };
+        expect(count()).toBe(0);
+        worlds.push(world);
+        expect(count()).toBe(0);
+        const proxy = { ...world, connections: 2, onlineCount() { return this.connections; } };
+        worlds[0] = proxy;
+        expect(count()).toBe(2);
+        proxy.connections = 1;
+        expect(count()).toBe(1);
+        worlds.pop();
+        expect(count()).toBe(0);
+      } finally {
+        await parts.onStop?.();
+      }
     } finally {
       rmSync(scratchDir, { recursive: true, force: true });
     }
