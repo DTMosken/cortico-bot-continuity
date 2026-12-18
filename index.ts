@@ -72,6 +72,7 @@ export interface BotConfig extends CoreConfig {
   subagents?: PersonaConfig['subagents'];
   worlds: {
     qq: QQConfigSection;
+    'qqbot-continuity'?: { appId?: string };
     console: WorldSection & { pin: string };
     websearch: WebSearchConfigSection;
   };
