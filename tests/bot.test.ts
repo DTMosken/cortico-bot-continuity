@@ -596,6 +596,90 @@ it('keeps QQ bridge group history separate and uses the delivered AstrBot chat f
   } finally { await persona.dispose(); rmSync(memoryDir, { recursive: true, force: true }); }
 });
 
+it('separates official QQ conversations and records only confirmed speech in the destination', async () => {
+  const memoryDir = mkdtempSync(join(tmpdir(), 'continuity-official-'));
+  const source = 'qqbot-continuity';
+  const results = [
+    { text: '[send failed] permission', failed: true },
+    '[sent #2 → app:group:A 群 A, 被动回复]',
+    '[sent #3 → app:c2c:A 私聊, 被动回复]',
+    { text: '[sent #4 → app:group:A 群 A, 被动回复]\n[send failed] item 2', failed: true },
+    '{"streaming":true}',
+  ];
+  const worlds = [{ id: source, tools: () => ['send_message', 'send_media', 'stream_message'].map(suffix =>
+    ({ name: 'qqbot_continuity_' + suffix, tags: ['speak'], handler: async () => results.shift() })) }] as never[];
+  const cfg = definition.defaults();
+  cfg.worlds = { ...cfg.worlds, [source]: { appId: 'app' } };
+  const frames: string[] = [];
+  const persona = new ContinuityPersona({ memoryDir, cfg, worlds });
+  persona.attach(makeFakeHarnessApi({ injectInternal: text => frames.push(text) }));
+  const incoming = (cursor: number, kind: string, appId = 'app') => ({
+    cursor, source, type: source + '.message', origin: 'external', senderKey: source + '.' + kind + ':A',
+    ts: new Date().toISOString(), text: 'incoming', meta: { target: { kind, id: 'A' }, appId, ref: String(cursor), senderId: 'qq:987' },
+  } as EventEnvelope);
+  try {
+    await persona.onDelivery({ events: [incoming(1, 'group'), incoming(2, 'c2c'), incoming(3, 'group', 'other')] });
+    const tools = persona.declareSessions().find(s => s.id === 'main')!.tools();
+    const send = (suffix: string, args: Record<string, unknown>) =>
+      tools.find(t => t.name === 'qqbot_continuity_' + suffix)!.handler(args, { role: 'main', log: nullLogger() });
+    await send('send_message', { to: 'group:A', text: 'rejected' });
+    await send('send_message', { reply_to: '#1', text: 'answer' });
+    await send('send_message', { to: 'c2c:A', reply_to: '#1', private_reply: true, text: 'private' });
+    await send('send_media', { to: 'group:A', items: [{ text: 'sent' }, { text: 'failed' }] });
+    await send('stream_message', { to: 'c2c:A', followModel: true });
+    const done = incoming(4, 'c2c');
+    done.type = source + '.sent';
+    done.meta!.followedText = 'finished';
+    await persona.onDelivery({ events: [done] });
+    const { scenes } = JSON.parse(readFileSync(join(memoryDir, 'state/appraisal-history.json'), 'utf8'));
+    const lines = (key: string) => scenes[source + ':' + key].map((m: { text: string }) => m.text);
+    expect(lines('group:app:A')).toEqual(['incoming', 'answer', 'sent']);
+    expect(lines('private:app:A')).toEqual(['incoming', 'private', 'finished']);
+    expect(lines('group:other:A')).toEqual(['incoming']);
+    expect(scenes[source + ':group:app:A'][0]).toMatchObject({ speaker: 'qq:987', messageId: '1' });
+    expect(frames.join('\n')).toContain('Scene: QQ c2c (…A) #2.');
+  } finally { await persona.dispose(); rmSync(memoryDir, { recursive: true, force: true }); }
+});
+
+it('keeps colliding QQ suffixes separate and strips the internal delivery address from returned receipts', async () => {
+  const memoryDir = mkdtempSync(join(tmpdir(), 'continuity-qq-suffix-'));
+  const source = 'qqbot-continuity';
+  const ids = ['11111111111111111111111111ABC123', '22222222222222222222222222ABC123'];
+  const cfg = definition.defaults();
+  cfg.worlds = { ...cfg.worlds, [source]: { appId: 'app' } };
+  const results = [
+    { text: '[已发送 #3 → Alice(ABC123) · 被动 3/4 · 59m]', qqbotReceipt: { appId: 'app', to: 'c2c:' + ids[1], count: 1 } },
+    { text: '[已发送 #4 → Alice(ABC123) · 主动]\n[send failed] item 2', failed: true,
+      qqbotReceipt: { appId: 'app', to: 'c2c:' + ids[0], count: 1 } },
+    { text: '[已发送 #5 → Alice(ABC123) · 主动]' },
+  ];
+  const worlds = [{ id: source, tools: () => ['send_message', 'send_media'].map(suffix =>
+    ({ name: 'qqbot_continuity_' + suffix, tags: ['speak'], handler: async () => results.shift() })) }] as never[];
+  const frames: string[] = [];
+  const persona = new ContinuityPersona({ memoryDir, cfg, worlds });
+  persona.attach(makeFakeHarnessApi({ injectInternal: text => frames.push(text) }));
+  try {
+    await persona.onDelivery({ events: ids.map((id, i) => ({
+      cursor: i + 1, source, type: source + '.message', origin: 'external', senderKey: source + '.c2c:' + id,
+      ts: new Date().toISOString(), text: 'incoming', meta: { target: { kind: 'c2c', id }, appId: 'app', ref: String(i + 1) },
+    } as EventEnvelope)) });
+    const tools = persona.declareSessions().find(s => s.id === 'main')!.tools();
+    const send = (name: string, args: Record<string, unknown>) =>
+      tools.find(t => t.name === 'qqbot_continuity_' + name)!.handler(args, { role: 'main', log: nullLogger() });
+    const answer = await send('send_message', { reply_to: '#2', text: 'reply' });
+    const media = await send('send_media', { to: 'c2c:' + ids[0], items: [{ text: 'sent' }, { text: 'failed' }] });
+    await send('send_message', { to: 'c2c:' + ids[1], text: 'unconfirmed' });
+    expect(media).toMatchObject({ failed: true });
+    for (const id of ids) expect(JSON.stringify([frames, answer, media])).not.toContain(id);
+    expect(frames.join('\n')).toContain('Scene: QQ c2c (…ABC123) #1.');
+    expect(frames.join('\n')).toContain('Scene: QQ c2c (…ABC123) #2.');
+    const { scenes } = JSON.parse(readFileSync(join(memoryDir, 'state/appraisal-history.json'), 'utf8'));
+    const lines = (id: string) => scenes[source + ':private:app:' + id].map((m: { text: string }) => m.text);
+    expect(lines(ids[0])).toEqual(['incoming', 'sent']);
+    expect(lines(ids[1])).toEqual(['incoming', 'reply']);
+  } finally { await persona.dispose(); rmSync(memoryDir, { recursive: true, force: true }); }
+});
+
 it('shares cooldown across successful speak tools without target metadata or turn settlement', async () => {
   const memoryDir = mkdtempSync(join(tmpdir(), 'continuity-global-speech-'));
   const sent: string[] = [];

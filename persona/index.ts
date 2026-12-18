@@ -21,7 +21,7 @@ import type { BotConfig } from '../index.ts';
 import { readTextFile, hourIn } from 'cortico/core/util.ts';
 import { renderTemplate } from 'cortico/core/template.ts';
 import { renderWorldEnvPrompt } from 'cortico/core/prefix.ts';
-import { parseConversationAddress, QQ_SPEECH, sentReceipt, type QqSpeech } from './qq-speech.ts';
+import { officialReceipt, officialScene, parseConversationAddress, QQ_SPEECH, sentReceipt, type QqSpeech } from './qq-speech.ts';
 import { Subagents } from './subagents/index.ts';
 import { createDreamRuntime } from './subconscious/runtime.ts';
 import { SUBAGENTS_CONFIG_GROUP, subagentsConfig, validateSubagentsDraft } from './subagents/config.ts';
@@ -39,7 +39,7 @@ import { WakeManager, tickTimeText } from './rhythm.ts';
 import { DREAM, Dream, DREAM_TOOL_DECLS } from './subconscious/index.ts';
 import { CharacterState, PARTICIPATION_COOLDOWN } from './character-state.ts';
 import { Appraiser } from './appraisal.ts';
-import { AppraisalHistory, sceneFor, toAppraisalMessage, eventMatch } from './appraisal-context.ts';
+import { AppraisalHistory, frameScene, sceneFor, toAppraisalMessage, eventMatch } from './appraisal-context.ts';
 import { cleanSnapshot } from './context-material.ts';
 import { decideFrame, ruleError, StateRefresh, validateRules, type ObservedEvent } from './cognition.ts';
 import { jevSecretName, jevSource, PERSONA_CONFIG_GROUP, PERSONA_DEFAULTS, COGNITION_CONFIG_GROUP, DREAM_CONFIG_GROUP, GENERAL_CONFIG_GROUP, dreamConfig } from './config.ts';
@@ -364,6 +364,12 @@ export class ContinuityPersona extends Cormini {
         ?? this.recentEvents.filter(event => event.eventType === 'astrbot.message').at(-1)?.sceneKey.split(':')[1] ?? 'group';
       return `astrbot:${kind}:${id}`;
     }
+    if (speech.source === 'qqbot-continuity') {
+      const appId = this.cfg.worlds?.['qqbot-continuity']?.appId;
+      if (args.to !== undefined) return officialScene(appId, args.to);
+      const ref = String(args.reply_to ?? '').trim().replace(/^#/, '');
+      return this.qqMessageScenes.get(`${speech.source}:${appId}:${ref}`);
+    }
     const address = parseConversationAddress(args.to);
     if (address) return `${speech.source}:${address.kind}:${address.id}`;
     const reply = String(args.reply_to ?? '').trim().replace(/^#/, '');
@@ -379,12 +385,21 @@ export class ContinuityPersona extends Cormini {
         ...tool,
         tags: speech && !tool.tags.includes('speak') ? [...tool.tags, 'speak' as const] : tool.tags,
         handler: async (args, ctx) => {
-          const scene = speech && this.speechScene(speech, args);
-          const text = speech?.mode === 'confirm' ? this.pendingQqDraft?.text ?? '' : typeof args.text === 'string' ? args.text : '';
-          const result = await tool.handler(args, ctx);
+          let scene = speech && this.speechScene(speech, args);
+          let text = speech?.mode === 'confirm' ? this.pendingQqDraft?.text ?? '' : typeof args.text === 'string' ? args.text : '';
+          const raw = await tool.handler(args, ctx);
+          const confirmed = speech?.source === 'qqbot-continuity' ? officialReceipt(raw) : undefined;
+          const result = typeof raw !== 'string' && 'qqbotReceipt' in raw ? { text: raw.text, failed: raw.failed, blobs: raw.blobs } : raw;
           const output = typeof result === 'string' ? result : result.text;
           const ok = typeof result === 'string' || !result.failed;
-          const sent = ok && speech && sentReceipt(speech.source, output);
+          let sent = false;
+          if (speech?.source === 'qqbot-continuity') {
+            scene = confirmed?.scene;
+            sent = !!confirmed && (ok || Array.isArray(args.items));
+            if (confirmed && Array.isArray(args.items)) {
+              text = args.items.slice(0, confirmed.count).map(item => item.text ?? args.text ?? '[media]').join('\n');
+            } else if (!text && (args.fileType || args.voice || args.image)) text = '[media]';
+          } else if (speech && ok) sent = sentReceipt(speech.source, output);
           if (speech?.mode === 'send' ? sent : ok && speech?.mode !== 'alreadySent') this.recordSpeech();
           if (ctx.role !== MAIN || !speech) return result;
           if (speech.mode === 'draft' && output.startsWith('[draft staged')) {
@@ -618,7 +633,14 @@ export class ContinuityPersona extends Cormini {
 
   override async onDelivery(ctx: { events: import('cortico/core/types.ts').EventEnvelope[] }): Promise<void> {
     super.onDelivery(ctx);
-    const external = ctx.events.filter((event) => event.origin === 'external' && event.type !== HANDOFF_NOTE_TYPE);
+    for (const event of ctx.events) {
+      if (event.type !== 'qqbot-continuity.sent' || typeof event.meta?.followedText !== 'string') continue;
+      const scene = sceneFor(event);
+      if (scene.kind === 'unknown') continue;
+      this.recordSpeech();
+      this.appraisalHistory.add(scene.key, [{ ...toAppraisalMessage(event), text: event.meta.followedText, speaker: 'bot', role: 'bot' }]);
+    }
+    const external = ctx.events.filter((event) => event.origin === 'external' && event.type !== HANDOFF_NOTE_TYPE && event.type !== 'qqbot-continuity.sent');
     if (external.length === 0) return;
     const astrbot = external.filter(event => event.type === 'astrbot.message');
     const current = astrbot.filter(event => event.meta?.notice !== true).at(-1) ?? astrbot.at(-1);
@@ -654,7 +676,8 @@ export class ContinuityPersona extends Cormini {
     for (const event of external) {
       const message = toAppraisalMessage(event);
       if (message.messageId) {
-        this.qqMessageScenes.set(`${event.source}:${message.messageId}`, sceneFor(event).key);
+        const scope = event.source === 'qqbot-continuity' ? `${event.source}:${event.meta?.appId}` : event.source;
+        this.qqMessageScenes.set(`${scope}:${message.messageId}`, sceneFor(event).key);
         if (this.qqMessageScenes.size > 500) this.qqMessageScenes.delete(this.qqMessageScenes.keys().next().value!);
       }
       const scene = sceneFor(event);
@@ -674,7 +697,7 @@ export class ContinuityPersona extends Cormini {
         restraint: appraisal.restraint, intimacy: appraisal.intimacy,
       });
       const frame = this.character.frameForCurrentState(appraisal, scene, false)
-        .replace('[system/cognitive-frame]', `[system/cognitive-frame]\nScene: ${key}. Apply only to this scene.`);
+        .replace('[system/cognitive-frame]', `[system/cognitive-frame]\nScene: ${frameScene(key, selected[0]!)}. Apply only to this scene.`);
       this.api().injectInternal(frame + '\n[/system/cognitive-frame]', 'cognitive-frame');
     }
   }

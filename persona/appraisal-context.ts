@@ -1,4 +1,4 @@
-import { parseConversationAddress } from './qq-speech.ts';
+import { officialConversation, parseConversationAddress } from './qq-speech.ts';
 import { renameSync, writeFileSync } from 'node:fs';
 import { readTextFile } from 'cortico/core/util.ts';
 import { join } from 'node:path';
@@ -24,7 +24,7 @@ export interface AppraisalInput {
   mechanical?: Record<string, string>;
 }
 
-export const isQqPrivateScene = (key: string): boolean => /^(?:qq|qqbot|astrbot):private:/iu.test(key);
+export const isQqPrivateScene = (key: string): boolean => /^(?:qq|qqbot|qqbot-continuity|astrbot):private:/iu.test(key);
 
 interface HistoryState { version: 1; scenes: Record<string, AppraisalMessage[]> }
 const MAX_HISTORY = 20;
@@ -32,6 +32,10 @@ const MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const MAX_SCENES = 200;
 
 function conversation(event: EventEnvelope) {
+  if (event.source === 'qqbot-continuity') {
+    const target = event.meta?.target as { kind?: unknown; id?: unknown } | undefined;
+    return officialConversation(event.meta?.appId, target?.kind, target?.id);
+  }
   const conv = event.meta?.conv;
   return event.source === 'qqbot' && typeof conv === 'string' ? parseConversationAddress(conv)
     : conv as { kind?: string; id?: string | number } | undefined;
@@ -52,16 +56,26 @@ export function sceneFor(event: EventEnvelope): { key: string; kind: 'person' | 
   return { key: `${source}:batch`, kind: 'unknown' };
 }
 
+/** Keep the full scene key for state and history. A message number distinguishes identical tails in one batch. */
+export function frameScene(key: string, event: EventEnvelope): string {
+  if (event.source !== 'qqbot-continuity') return key;
+  const target = event.meta?.target as { kind?: string; id?: string } | undefined;
+  if (typeof target?.id !== 'string' || !target.kind) return key;
+  const ref = event.meta?.ref;
+  return `QQ ${target.kind} (…${target.id.slice(-6)})${ref ? ` #${ref}` : ''}`;
+}
+
 export function toAppraisalMessage(event: EventEnvelope): AppraisalMessage {
   const meta = event.meta as { sender_name?: unknown; message_id?: unknown } | undefined;
-  const messageId = meta?.message_id ?? (event.source === 'qqbot' ? event.meta?.platformMessageId : undefined);
+  const messageId = event.source === 'qqbot-continuity' ? event.meta?.ref : meta?.message_id ?? (event.source === 'qqbot' ? event.meta?.platformMessageId : undefined);
   return {
     cursor: event.cursor,
     messageId: messageId === undefined ? undefined : String(messageId),
     ts: event.ts,
     source: event.source || 'unknown',
     type: event.type || 'unknown',
-    speaker: typeof meta?.sender_name === 'string' ? meta.sender_name
+    speaker: event.source === 'qqbot-continuity' && typeof event.meta?.senderId === 'string' ? event.meta.senderId
+      : typeof meta?.sender_name === 'string' ? meta.sender_name
       : event.source === 'qqbot' && typeof event.meta?.sender === 'string' ? event.meta.sender : event.senderKey || 'unknown',
     text: typeof event.text === 'string' ? event.text : '',
     role: 'external',
@@ -129,5 +143,5 @@ export function eventMatch(event: EventEnvelope): Required<FrameValues> {
   const scene = sceneFor(event);
   const conv = conversation(event);
   return { world: event.source || 'unknown', eventType: event.type || 'unknown', sceneKey: scene.key,
-    sceneKind: conv?.kind || (scene.kind === 'person' ? 'private' : scene.kind), senderKey: event.senderKey ?? '' };
+    sceneKind: conv?.kind || (scene.kind === 'person' ? 'private' : scene.kind), senderKey: event.source === 'qqbot-continuity' && typeof event.meta?.senderId === 'string' ? event.meta.senderId : event.senderKey ?? '' };
 }
