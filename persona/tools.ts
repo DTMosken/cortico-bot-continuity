@@ -54,7 +54,7 @@ export function memoCapGuard(ws: GitWorkspaceMemory, memo: MemoTiers, destRel: s
   return null;
 }
 
-export function toolUsageText(role: PersonaRole, caps: { residentCap: number; activeCap: number }): string {
+export function toolUsageText(role: PersonaRole, caps: { residentCap: number; activeCap: number }, stateReview = false): string {
   switch (role) {
     case 'subagent':
       return 'Memory is read-only. Use assigned read tools and return proposed changes in result.';
@@ -64,6 +64,7 @@ export function toolUsageText(role: PersonaRole, caps: { residentCap: number; ac
         '* Run independent tool calls in parallel when possible.',
         '* External speech arrives in `external_event_frame` deliveries. User messages are internal machinery: ticks, wakes and notices.',
         '* When a casual reply needs no follow-up, call the sending tool and then `end_turn` in the same response. If you need the receipt to decide what to do next, wait for it.',
+        ...(stateReview ? ['* If a STATE receipt allows a rewrite, use the same sending tool in your very next response, changing only `text`. The revision replaces the staged message and is reviewed again. To drop it, end the turn. To send unchanged, use `state_review_resolve` with `proceed` and a reason. Cancel first for other changes.'] : []),
         '* Call `end_turn` when done. A response without tool calls also ends the turn.',
         '* Direct output is private thought. To communicate, use the World speaking tools and follow their sending flow.',
         '* `note/` holds long-term notes, read on demand. Organize `note/library/` as you choose.',

@@ -799,7 +799,7 @@
     },
     {
       "name": "state_review_resolve",
-      "description": "Resolve a staged action in this session. cancel discards it; proceed requires a reason for proceeding and executes the unchanged action once. To revise, cancel then resubmit the original tool. Skipped later calls are never replayed automatically.",
+      "description": "Use proceed with a reason to execute the unchanged action once, or cancel to discard it. In main, when the receipt allows a rewrite, call the same sending tool in the very next response changing only text. This replaces the staged message and triggers a fresh review without cancel. For other changes, cancel first. Ending the turn discards pending actions. Skipped calls are never replayed.",
       "parameters": {
         "type": "object",
         "properties": {

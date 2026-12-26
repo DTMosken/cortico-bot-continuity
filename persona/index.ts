@@ -571,7 +571,7 @@ export class ContinuityPersona extends Cormini {
     return toolUsageText(asPersonaRole(sessionId), {
       residentCap: this.cfg.memo.residentCap,
       activeCap: this.cfg.memo.activeCap,
-    });
+    }, this.cfg.cognition?.stateReview?.enabled);
   }
 
   /** 各模板占位符此刻的值(纯展示,控制台的旁注用)。`worlds.*` 那几个由各 World 自报。 */

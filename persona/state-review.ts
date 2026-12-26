@@ -3,6 +3,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { decodeText, readTextFile } from 'cortico/core/util.ts';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, posix } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type { CoreApi, ToolCallContext, ToolDef, ToolOutcome, ToolSpec } from 'cortico/core/types.ts';
 import type { GitWorkspaceMemory } from '../base/persona/memory.ts';
 import { fileReadView, grepFileText, isBlobRead } from '../base/persona/workspaceTools.ts';
@@ -13,7 +14,7 @@ import { retryBusy } from 'cortico/core/fs-busy.ts';
 
 export const RESOLVE_STATE_SPEC: ToolSpec = {
   name: 'state_review_resolve', tags: ['flow'],
-  description: 'Resolve a staged action in this session. cancel discards it; proceed requires a reason for proceeding and executes the unchanged action once. To revise, cancel then resubmit the original tool. Skipped later calls are never replayed automatically.',
+  description: 'Use proceed with a reason to execute the unchanged action once, or cancel to discard it. In main, when the receipt allows a rewrite, call the same sending tool in the very next response changing only text. This replaces the staged message and triggers a fresh review without cancel. For other changes, cancel first. Ending the turn discards pending actions. Skipped calls are never replayed.',
   parameters: { type: 'object', properties: {
     id: { type: 'string' }, decision: { type: 'string', enum: ['cancel', 'proceed'] }, reason: { type: 'string' },
   }, required: ['id', 'decision'] },
@@ -23,7 +24,14 @@ interface TurnReview { enabled: boolean; failed: boolean; needsReceiptRound?: nu
 interface Metadata { migrationNotified: boolean; migrationPending: boolean; outageNotified: boolean; scopeMigrationNotified?: boolean }
 interface Pending {
   id: string; role: string; tool: ToolDef; args: Record<string, unknown>; stateRevision: string;
-  targetRevision: string; target: () => string;
+  targetRevision: string; target: () => string; rewriteRound?: number;
+}
+
+function revisesMessage(item: Pending, tool: ToolDef, args: Record<string, unknown>, round?: number): boolean {
+  if (round === undefined || round !== item.rewriteRound || tool.name !== item.tool.name || !tool.tags.includes('speak')) return false;
+  const { text, ...rest } = args;
+  const { text: original, ...previous } = item.args;
+  return typeof text === 'string' && !!text.trim() && text.trim() !== String(original).trim() && isDeepStrictEqual(rest, previous);
 }
 interface ReviewOptions {
   memory: GitWorkspaceMemory; appraiser: Appraiser; enabled: () => boolean; core: () => CoreApi | null;
@@ -208,16 +216,26 @@ export class StateReview {
     const reviewed: ToolDef[] = tools.map(tool => tool.name === RESOLVE_STATE_SPEC.name ? tool : { ...tool, handler: async (args, context) => {
       const snapshot = this.begin(role);
       const turn = this.turns.get(role)!;
-      if (effects(tool) && !(tool.name === 'qq_confirm' && args.decision === 'cancel')
-        && [...this.pending.values()].some(item => item.role === role)) return '[state review waiting] A preceding action is staged. Nothing executed; resolve it before resubmitting this call.';
-      if (!this.reviewing(role, snapshot) || bypassesStateReview(tool, args)) return this.execute(tool, args, context);
-      const constraints = snapshot.constraints.filter(rule => appliesTo(rule, role, tool));
+      const constraints = this.reviewing(role, snapshot) && !bypassesStateReview(tool, args)
+        ? snapshot.constraints.filter(rule => appliesTo(rule, role, tool)) : [];
+      let replaced: Pending | undefined;
+      if (effects(tool) && !(tool.name === 'qq_confirm' && args.decision === 'cancel')) {
+        const pending = [...this.pending.values()].filter(item => item.role === role);
+        if (pending.length === 1 && constraints.length && pending[0].stateRevision === snapshot.revision
+          && revisesMessage(pending[0], tool, args, context.round)) {
+          replaced = pending[0];
+        } else if (pending.length) {
+          if (tool.tags.includes('speak')) turn.needsReceiptRound = context.round;
+          return '[state review waiting] A preceding action is staged. Nothing executed. Use state_review_resolve to cancel or proceed with a reason before retrying other actions.';
+        }
+      }
       if (!constraints.length) return this.execute(tool, args, context);
       const prepared = this.prepare(tool, args, role, readReview);
       const targetRevision = prepared.target();
       const assessment = await this.options.appraiser.reviewAction(prepared.action, constraints, prepared.history, undefined, context.log.child('state-review'));
       if (context.signal?.aborted || this.turns.get(role) !== turn) return '[state review stopped] Turn ended; nothing executed.';
       if (this.documents.read().revision !== snapshot.revision || prepared.target() !== targetRevision || !this.available(tool, role)) return '[state review stopped] STATE, target or tool availability changed during review. Read current content and resubmit.';
+      if (replaced && !this.pending.delete(replaced.id)) return '[state review stopped] Staged message expired during review. Nothing executed.';
       if (assessment.kind === 'unavailable') {
         const wasFailed = !!this.failureReason;
         turn.failed = true; this.failureReason = assessment.reason;
@@ -241,7 +259,10 @@ export class StateReview {
       if (!this.options.enabled()) return '[state review stopped] Review was disabled; nothing executed. Resubmit if still needed.';
       const id = randomUUID();
       turn.needsReceiptRound = context.round;
-      this.pending.set(id, { id, role, tool, args: structuredClone(args), stateRevision: snapshot.revision, targetRevision, target: prepared.target });
+      const rewriteRound = role === 'main' && context.round !== undefined && tool.tags.includes('speak')
+        && tool.name !== 'qq_draft' && tool.name !== 'qq_confirm' && typeof args.text === 'string' && args.text.trim()
+        ? context.round + 1 : undefined;
+      this.pending.set(id, { id, role, tool, args: structuredClone(args), stateRevision: snapshot.revision, targetRevision, target: prepared.target, rewriteRound });
       const findings = conflicts.map(rule => {
         const choice = assessment.kind === 'reviewed' ? assessment.choices[rule.id] : 'insufficient';
         return `- ${rule.id}（${choice === 'remind' ? '疑似冲突' : '信息不足'}）：${rule.instruction}`
@@ -250,7 +271,9 @@ export class StateReview {
       return `[state review staged] ${tool.name} 已暂存，尚未执行。\n`
         + `暂存 ID：${id}\n待核对的约束：\n${findings.join('\n')}\n`
         + (assessment.kind === 'insufficient' ? `审核信息不足：${assessment.reason}\n` : '')
-        + '如需坚持执行，请先针对上述约束说明理由。通过 state_review_resolve 取消或填写理由后坚持执行。修改时先取消，再用原工具提交新参数。';
+        + (rewriteRound !== undefined
+          ? '改稿时，下一次响应直接用同一工具，只改 text，其他参数保持原样。新稿替换旧稿并重新审核，无需先取消。放弃可直接结束回合。原样发送须用 state_review_resolve 选择 proceed 并针对上述约束说明理由。其他修改先用 cancel 取消。'
+          : '如需坚持执行，请先针对上述约束说明理由。通过 state_review_resolve 取消或填写理由后坚持执行。修改时先取消，再用原工具提交新参数。');
     } });
     const end = role === 'main' && reviewed.find(tool => tool.name === 'end_turn');
     if (end) {
