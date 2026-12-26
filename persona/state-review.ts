@@ -19,7 +19,7 @@ export const RESOLVE_STATE_SPEC: ToolSpec = {
   }, required: ['id', 'decision'] },
 };
 
-interface TurnReview { enabled: boolean; failed: boolean }
+interface TurnReview { enabled: boolean; failed: boolean; needsReceiptRound?: number }
 interface Metadata { migrationNotified: boolean; migrationPending: boolean; outageNotified: boolean; scopeMigrationNotified?: boolean }
 interface Pending {
   id: string; role: string; tool: ToolDef; args: Record<string, unknown>; stateRevision: string;
@@ -205,7 +205,7 @@ export class StateReview {
   }
 
   wrap(tools: ToolDef[], role: string, readReview?: ReadReview): ToolDef[] {
-    return tools.map(tool => tool.name === RESOLVE_STATE_SPEC.name ? tool : { ...tool, handler: async (args, context) => {
+    const reviewed: ToolDef[] = tools.map(tool => tool.name === RESOLVE_STATE_SPEC.name ? tool : { ...tool, handler: async (args, context) => {
       const snapshot = this.begin(role);
       const turn = this.turns.get(role)!;
       if (effects(tool) && !(tool.name === 'qq_confirm' && args.decision === 'cancel')
@@ -240,6 +240,7 @@ export class StateReview {
       if (!conflicts.length) return this.execute(tool, args, context);
       if (!this.options.enabled()) return '[state review stopped] Review was disabled; nothing executed. Resubmit if still needed.';
       const id = randomUUID();
+      turn.needsReceiptRound = context.round;
       this.pending.set(id, { id, role, tool, args: structuredClone(args), stateRevision: snapshot.revision, targetRevision, target: prepared.target });
       const findings = conflicts.map(rule => {
         const choice = assessment.kind === 'reviewed' ? assessment.choices[rule.id] : 'insufficient';
@@ -251,6 +252,17 @@ export class StateReview {
         + (assessment.kind === 'insufficient' ? `审核信息不足：${assessment.reason}\n` : '')
         + '如需坚持执行，请先针对上述约束说明理由。通过 state_review_resolve 取消或填写理由后坚持执行。修改时先取消，再用原工具提交新参数。';
     } });
+    const end = role === 'main' && reviewed.find(tool => tool.name === 'end_turn');
+    if (end) {
+      const finish = end.handler;
+      end.handler = async (args, context) => {
+        // Core reads endsTurn after the handler. Keep the barrier, but let the next response handle the receipt.
+        end.endsTurn = context.round === undefined || this.turns.get(role)?.needsReceiptRound !== context.round;
+        if (!end.endsTurn) return '[end_turn skipped] Check the preceding receipt before deciding how to proceed.';
+        return finish(args, context);
+      };
+    }
+    return reviewed;
   }
 
   prepare(tool: ToolDef, args: Record<string, unknown>, role: string, readReview?: ReadReview): PreparedAction {
@@ -260,7 +272,16 @@ export class StateReview {
 
   private async execute(tool: ToolDef, args: Record<string, unknown>, context: ToolCallContext): Promise<string | ToolOutcome> {
     const state = tool.name === 'read_file' && this.options.memory.normalize(String(args.path ?? '')) === STATE_PATH ? this.documents.read() : null;
-    const result = await tool.handler(args, context);
+    let result: string | ToolOutcome | undefined;
+    try {
+      result = await tool.handler(args, context);
+    } finally {
+      if (tool.tags.includes('speak') && (result === undefined || (typeof result !== 'string' && result.failed)
+        || /^\[send (?:failed|denied)\]/u.test(outputText(result)))) {
+        const turn = this.turns.get(context.role);
+        if (turn) turn.needsReceiptRound = context.round;
+      }
+    }
     const text = outputText(result);
     if (tool.name === 'qq_draft' && text.startsWith('[draft staged')) this.draft = { args: structuredClone(args), revision: randomUUID() };
     if (tool.name === 'qq_confirm' && (args.decision === 'cancel' || /^\[sent/u.test(text))) this.draft = null;

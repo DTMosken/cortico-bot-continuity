@@ -329,7 +329,7 @@ it('cancels pending work on disable while a turn keeps its original setting unti
   expect(f.memory.readFile('note/a.md')).toBe('new'); expect(f.requests).toHaveLength(1);
 });
 
-function personaFixture() {
+function personaFixture(worlds: ReturnType<typeof makeFakeIO>[] = []) {
   const f = fixture(); const appraiser = new Appraiser(f.cfg.appraisal!, { loadLaya: async () => ({
     systemOne: async (state, questions) => {
       f.requests.push(JSON.parse(String(state)));
@@ -340,9 +340,70 @@ function personaFixture() {
   f.cfg.cognition!.blacklist = [{ id: 'all', label: 'all', enabled: true, match: {} }];
   f.cfg.providers = { fixture: { kind: 'openai-responses-compat', baseUrl: 'https://model.test', spec: { model: 'test-model', thinking: false } } };
   f.cfg.activeProvider = 'fixture';
-  const persona = new ContinuityPersona({ cfg: f.cfg, appraiser, memoryDir: f.memory.memoryDir, dataDir: join(f.root, 'data'), deploymentDir: f.root });
+  const persona = new ContinuityPersona({ cfg: f.cfg, appraiser, worlds, memoryDir: f.memory.memoryDir, dataDir: join(f.root, 'data'), deploymentDir: f.root });
   closers.push(() => persona.dispose()); return { ...f, persona };
 }
+
+it.each([true, false])('ends successful replies immediately but lets the next response handle failed or staged speech (streaming=%s)', async streaming => {
+  const sent: string[] = [];
+  const worlds = [makeFakeIO('chat', [{
+    name: 'chat_send', description: 'Send text.', tags: ['speak'],
+    parameters: { type: 'object', properties: { text: { type: 'string' } } },
+    handler: async ({ text }) => {
+      if (text === 'empty') return '[send failed] empty message';
+      if (text === 'rejected') return { text: 'Rejected by server', failed: true };
+      if (text === 'offline') throw new Error('Offline');
+      sent.push(String(text));
+      return '[sent]';
+    },
+  }])];
+  const f = personaFixture(worlds);
+  const llm = new FakeLLM();
+  const declarations = f.persona.declareSessions.bind(f.persona);
+  if (!streaming) f.persona.declareSessions = () => declarations().map(decl => ({ ...decl, outputTap: undefined }));
+  const core = new Core({ config: f.cfg, rootDir: f.root, memoryDir: f.memory.memoryDir, dataDir: join(f.root, 'data'), secret: () => '' },
+    { persona: f.persona, worlds, llm });
+  const send = (text: string) => ({ name: 'chat_send', args: { text } });
+  const end = { name: 'end_turn' };
+  const idle = async (previous: number) => {
+    const deadline = Date.now() + 5000;
+    while (llm.calls.length === previous || core.loop.getStatus().phase.state !== 'idle') {
+      if (Date.now() > deadline) throw new Error('Core did not finish');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  };
+  try {
+    f.choice('allow');
+    llm.script(toolReply([send('hello'), end]));
+    await core.start();
+    await idle(0);
+    expect(llm.calls).toHaveLength(1);
+    expect(sent).toEqual(['hello']);
+    f.cfg.cognition!.stateReview!.enabled = false;
+    for (const failure of ['empty', 'rejected', 'offline']) {
+      const before = llm.calls.length;
+      llm.script(toolReply([send(failure), send('other'), end]), toolReply([end]));
+      core.loop.injectInternal('Next reply.', 'test');
+      await idle(before);
+      expect(llm.calls).toHaveLength(before + 2);
+      expect(llm.calls.at(-1)!.messages.at(-1)?.content).toContain('[end_turn skipped]');
+    }
+    expect(sent).toEqual(['hello', 'other', 'other', 'other']);
+    f.cfg.cognition!.stateReview!.enabled = true;
+    f.choice('remind');
+    const before = llm.calls.length;
+    llm.script(toolReply([send('review me'), end]));
+    llm.fallback = () => {
+      const receipts = llm.calls.at(-1)!.messages.filter(m => m.role === 'tool').map(m => m.content ?? '');
+      const id = staged(receipts.find(text => text.startsWith('[state review staged]'))!);
+      return toolReply([{ name: 'state_review_resolve', args: { id, decision: 'proceed', reason: 'Reviewed the reply.' } }, end]);
+    };
+    core.loop.injectInternal('Review this reply.', 'test');
+    await idle(before);
+    expect(llm.calls).toHaveLength(before + 2);
+    expect(sent.slice(4)).toEqual(['review me']);
+  } finally { await core.stop(); }
+});
 
 it('exposes the live STATE catalogue only in enabled Dream sessions with main and Dream capabilities', async () => {
   const f = personaFixture();
