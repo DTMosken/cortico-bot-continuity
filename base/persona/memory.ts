@@ -213,6 +213,7 @@ function visibleEntry(name: string): boolean {
  * insideWorkspace 拒绝越出工作区的路径。
  */
 export class WorkspaceBlobStore implements BlobStore {
+  virtual?: (handle: string) => ReturnType<BlobStore['get']> | undefined;
   constructor(private readonly root: string, private readonly dir: string = BLOBS_DIR) {}
 
   /** put 实际写入的工作区相对路径，不含目录时补上 dir；不可写时抛错。 */
@@ -235,6 +236,8 @@ export class WorkspaceBlobStore implements BlobStore {
   }
 
   get(handle: string): { bytes: Uint8Array; mime: string } | null {
+    const virtual = this.virtual?.(handle);
+    if (virtual !== undefined) return virtual;
     const rel = handle.startsWith(MEM_SCHEME) ? handle.slice(MEM_SCHEME.length) : handle;
     if (!rel) return null;
     let abs: string;

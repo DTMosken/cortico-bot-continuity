@@ -151,6 +151,7 @@ const READ_FILE: Omit<ToolDef, 'handler'> = {
     type: 'object',
     properties: {
       path: { type: 'string', description: 'Workspace-relative path or log: attachment handle.' },
+      original_image: { type: 'boolean', description: 'Set true only to inspect details missing from an image preview. Use the original log: handle or workspace path. This appends the full image to the conversation.' },
       offset: { type: 'integer', description: 'First line to read, 1-indexed. Negative counts from the end (-1 is the last line). Omit to start at the top.' },
       limit: { type: 'integer', description: 'How many lines to read. Omit to read to the end.' },
     },
