@@ -1,6 +1,7 @@
 allowBuilds:
   esbuild: true
   onnxruntime-node: true
+  sharp: true
 minimumReleaseAgeExclude:
   - '@receptron/laya@0.1.2'
   - cortico@0.2.13
