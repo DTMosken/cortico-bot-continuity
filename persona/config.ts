@@ -18,6 +18,7 @@ export interface PersonaConfig {
     softRatio: number;
     /** 是否把部署 prompts/ 里的首轮对话作为合成开头送进请求。 */
     firstTurn: boolean;
+    imageQuality?: number;
   };
   loop: { softCap: number; hardCap: number };
   memo: { residentCap: number; activeCap: number };
@@ -120,6 +121,10 @@ export const PERSONA_CONFIG_GROUP: ConfigGroup = {
         'x-suffix': '×',
         'x-hot': true,
         description: '上下文预警阈值 = 阶段预算 × 此比例。',
+      },
+      'context.imageQuality': {
+        type: 'integer', title: '上下文图片质量', minimum: 0, maximum: 100, 'x-hot': true,
+        description: '新图片首次进入主会话时生成 WebP 预览，长边最多 1600 像素。默认 82，越低通常越省流量，设为 0 关闭。保留原图，已进入会话的图片不变。',
       },
       'context.firstTurn': {
         type: 'boolean',
@@ -294,8 +299,9 @@ export const PERSONA_CONFIG_GROUP: ConfigGroup = {
 /** 每次发言后参与意愿乘以的默认系数。 */
 export const PARTICIPATION_DECAY_DEFAULT = 0.95;
 
+export const DEFAULT_IMAGE_QUALITY = 82;
 export const PERSONA_DEFAULTS: PersonaConfig = {
-  context: { maxTokens: 128000, keepRatio: 0.1, softRatio: 0.85, firstTurn: false },
+  context: { maxTokens: 128000, keepRatio: 0.1, softRatio: 0.85, firstTurn: false, imageQuality: DEFAULT_IMAGE_QUALITY },
   loop: { softCap: 8, hardCap: 16 },
   // MEMORY 2 的三层容量(7±2 的 7)
   memo: { residentCap: 7, activeCap: 21 },

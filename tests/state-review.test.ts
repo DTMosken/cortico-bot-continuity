@@ -61,7 +61,7 @@ function fixture(options: { legacy?: boolean; enabled?: boolean; root?: string; 
     { name: 'end_turn', description: 'End turn.', tags: ['flow'], endsTurn: true, parameters: {}, handler: async () => '[ended]' }, ...extra,
   ], role);
   const call = async (name: string, args: Record<string, unknown>, role = 'dream', extra: ToolDef[] = []) => receipt(await tools(role, extra).find(tool => tool.name === name)!.handler(args, { role, log: nullLogger() }));
-  return { root, memory, statePath, cfg, review, tools, call, requests, injected,
+  return { root, memory, statePath, cfg, review, tools, call, requests, injected, appraiser,
     choice: (next: string) => { choice = next; }, currentChoice: () => choice, fail: (next: boolean) => { failed = next; }, isFailed: () => failed };
 }
 
@@ -219,6 +219,64 @@ it('cancel permits a revised action and end_turn clears pending actions', async 
   expect(f.memory.exists('note/a.md')).toBe(false); expect(f.requests).toHaveLength(2);
 });
 
+function stagedChat(role = 'main') {
+  const f = fixture();
+  const sent: unknown[] = [];
+  const review = new StateReview({ memory: f.memory, appraiser: f.appraiser, enabled: () => true, core: () => null,
+    speechContext: () => ({ recentDialogue: [] }), readOverride: () => null });
+  const send: ToolDef = { name: 'chat_send', tags: ['speak'], description: '', parameters: {},
+    handler: async args => { sent.push(args.text); return '[sent]'; } };
+  const tools = review.wrap([send, { ...send, name: 'other_send' }, { ...send, name: 'qq_draft' }, review.resolveTool(),
+    { name: 'end_turn', description: '', tags: ['flow'], parameters: {}, endsTurn: true, handler: async () => '[ended]' }], role);
+  const call = async (round: number, args: Record<string, unknown>, name = send.name) =>
+    receipt(await tools.find(tool => tool.name === name)!.handler(args, { role, round, log: nullLogger() }));
+  return { ...f, sent, call };
+}
+
+it('reviews each rewrite again and only keeps the latest staged message', async () => {
+  const f = stagedChat();
+  const initial = await f.call(1, { to: 'a', text: 'original', reply_to: '1' });
+  expect(initial).toContain('只改 text');
+  f.choice('insufficient');
+  const revised = await f.call(2, { reply_to: '1', to: 'a', text: 'revision' });
+  expect(staged(revised)).not.toBe(staged(initial));
+  expect(await f.call(2, {}, 'end_turn')).toContain('skipped');
+  expect(await f.call(3, { id: staged(initial), decision: 'proceed', reason: 'x' }, 'state_review_resolve')).toContain('expired');
+  expect(f.sent).toEqual([]);
+  f.choice('allow');
+  expect(await f.call(3, { to: 'a', reply_to: '1', text: 'final' })).toBe('[sent]');
+  expect(await f.call(3, {}, 'end_turn')).toBe('[ended]');
+  expect(await f.call(3, { id: staged(revised), decision: 'proceed', reason: 'x' }, 'state_review_resolve')).toContain('expired');
+  expect(f.sent).toEqual(['final']);
+  expect(f.requests).toHaveLength(3);
+});
+
+it('limits direct revisions to changed text, the original destination and the next response', async () => {
+  const f = stagedChat();
+  const args = { to: 'a', reply_to: '1', text: 'original' };
+  const id = staged(await f.call(1, args));
+  const next = { ...args, text: 'new' };
+  f.choice('allow');
+  expect(await f.call(1, next)).toContain('waiting');
+  for (const change of [{ to: 'b' }, { reply_to: '2' }, { image: 'other' }, { text: ' original ' }, { text: ' ' }]) {
+    expect(await f.call(2, { ...next, ...change })).toContain('waiting');
+  }
+  expect(await f.call(2, next, 'other_send')).toContain('waiting');
+  expect(await f.call(2, {}, 'end_turn')).toContain('skipped');
+  expect(await f.call(3, next)).toContain('waiting');
+  expect(f.requests).toHaveLength(1);
+  expect(f.sent).toEqual([]);
+  expect(await f.call(3, { id, decision: 'cancel' }, 'state_review_resolve')).toContain('cancelled');
+  expect(await f.call(3, next)).toBe('[sent]');
+});
+
+it.each([['main', 'qq_draft'], ['dream', 'chat_send']])('keeps explicit cancellation for %s %s', async (role, tool) => {
+  const f = stagedChat(role);
+  expect(await f.call(1, { text: 'first' }, tool)).toContain('修改时先取消');
+  expect(await f.call(2, { text: 'second' }, tool)).toContain('waiting');
+  expect(f.sent).toEqual([]);
+});
+
 it('rejects stale file and STATE versions, isolates role IDs and clears the pause on invalidation', async () => {
   const f = fixture(); let id = staged(await f.call('write_file', { path: 'note/a.md', content: 'old' }));
   expect(await f.call('state_review_resolve', { id, decision: 'cancel' }, 'main')).toContain('expired');
@@ -329,7 +387,7 @@ it('cancels pending work on disable while a turn keeps its original setting unti
   expect(f.memory.readFile('note/a.md')).toBe('new'); expect(f.requests).toHaveLength(1);
 });
 
-function personaFixture() {
+function personaFixture(worlds: ReturnType<typeof makeFakeIO>[] = []) {
   const f = fixture(); const appraiser = new Appraiser(f.cfg.appraisal!, { loadLaya: async () => ({
     systemOne: async (state, questions) => {
       f.requests.push(JSON.parse(String(state)));
@@ -340,9 +398,83 @@ function personaFixture() {
   f.cfg.cognition!.blacklist = [{ id: 'all', label: 'all', enabled: true, match: {} }];
   f.cfg.providers = { fixture: { kind: 'openai-responses-compat', baseUrl: 'https://model.test', spec: { model: 'test-model', thinking: false } } };
   f.cfg.activeProvider = 'fixture';
-  const persona = new ContinuityPersona({ cfg: f.cfg, appraiser, memoryDir: f.memory.memoryDir, dataDir: join(f.root, 'data'), deploymentDir: f.root });
+  const persona = new ContinuityPersona({ cfg: f.cfg, appraiser, worlds, memoryDir: f.memory.memoryDir, dataDir: join(f.root, 'data'), deploymentDir: f.root });
   closers.push(() => persona.dispose()); return { ...f, persona };
 }
+
+it.each([true, false])('ends successful replies immediately but lets the next response handle failed or staged speech (streaming=%s)', async streaming => {
+  const sent: string[] = [];
+  const worlds = [makeFakeIO('chat', [{
+    name: 'chat_send', description: 'Send text.', tags: ['speak'],
+    parameters: { type: 'object', properties: { text: { type: 'string' } } },
+    handler: async ({ text }) => {
+      if (text === 'empty') return '[send failed] empty message';
+      if (text === 'rejected') return { text: 'Rejected by server', failed: true };
+      if (text === 'offline') throw new Error('Offline');
+      sent.push(String(text));
+      return '[sent]';
+    },
+  }])];
+  const f = personaFixture(worlds);
+  const llm = new FakeLLM();
+  const declarations = f.persona.declareSessions.bind(f.persona);
+  if (!streaming) f.persona.declareSessions = () => declarations().map(decl => ({ ...decl, outputTap: undefined }));
+  const core = new Core({ config: f.cfg, rootDir: f.root, memoryDir: f.memory.memoryDir, dataDir: join(f.root, 'data'), secret: () => '' },
+    { persona: f.persona, worlds, llm });
+  const send = (text: string) => ({ name: 'chat_send', args: { text } });
+  const end = { name: 'end_turn' };
+  const idle = async (previous: number) => {
+    const deadline = Date.now() + 5000;
+    while (llm.calls.length === previous || core.loop.getStatus().phase.state !== 'idle') {
+      if (Date.now() > deadline) throw new Error('Core did not finish');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  };
+  try {
+    f.choice('allow');
+    llm.script(toolReply([send('hello'), end]));
+    await core.start();
+    await idle(0);
+    expect(llm.calls).toHaveLength(1);
+    expect(sent).toEqual(['hello']);
+    f.cfg.cognition!.stateReview!.enabled = false;
+    for (const failure of ['empty', 'rejected', 'offline']) {
+      const before = llm.calls.length;
+      llm.script(toolReply([send(failure), send('other'), end]), toolReply([end]));
+      core.loop.injectInternal('Next reply.', 'test');
+      await idle(before);
+      expect(llm.calls).toHaveLength(before + 2);
+      expect(llm.calls.at(-1)!.messages.at(-1)?.content).toContain('[end_turn skipped]');
+    }
+    expect(sent).toEqual(['hello', 'other', 'other', 'other']);
+    f.cfg.cognition!.stateReview!.enabled = true;
+    f.choice('remind');
+    const before = llm.calls.length;
+    llm.script(toolReply([send('review me'), end]));
+    llm.fallback = () => {
+      const receipts = llm.calls.at(-1)!.messages.filter(m => m.role === 'tool').map(m => m.content ?? '');
+      const id = staged(receipts.find(text => text.startsWith('[state review staged]'))!);
+      return toolReply([{ name: 'state_review_resolve', args: { id, decision: 'proceed', reason: 'Reviewed the reply.' } }, end]);
+    };
+    core.loop.injectInternal('Review this reply.', 'test');
+    await idle(before);
+    expect(llm.calls).toHaveLength(before + 2);
+    expect(sent.slice(4)).toEqual(['review me']);
+    const rewrite = llm.calls.length;
+    llm.script(toolReply([send('old'), end]));
+    llm.fallback = () => {
+      f.choice('allow');
+      return llm.calls.length === rewrite + 2 ? toolReply([send('corrected'), end]) : toolReply([end]);
+    };
+    core.loop.injectInternal('Revise this reply.', 'test');
+    await idle(rewrite);
+    expect(llm.calls).toHaveLength(rewrite + 2);
+    expect(sent.slice(5)).toEqual(['corrected']);
+    expect(f.persona.toolUsageText('main')).toContain('changing only `text`');
+    f.cfg.cognition!.stateReview!.enabled = false;
+    expect(f.persona.toolUsageText('main')).not.toContain('state_review_resolve');
+  } finally { await core.stop(); }
+});
 
 it('exposes the live STATE catalogue only in enabled Dream sessions with main and Dream capabilities', async () => {
   const f = personaFixture();

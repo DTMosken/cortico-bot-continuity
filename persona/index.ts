@@ -24,6 +24,7 @@ import { renderWorldEnvPrompt } from 'cortico/core/prefix.ts';
 import { officialReceipt, officialScene, parseConversationAddress, QQ_SPEECH, sentReceipt, type QqSpeech } from './qq-speech.ts';
 import { Subagents } from './subagents/index.ts';
 import { createDreamRuntime } from './subconscious/runtime.ts';
+import { ContextImages, originalImages } from './context-images.ts';
 import { SUBAGENTS_CONFIG_GROUP, subagentsConfig, validateSubagentsDraft } from './subagents/config.ts';
 import { subagentTaskText, subagentVars } from './subagents/prompts.ts';
 import { Cormini, MAIN, type CorminiOptions } from '../base/persona/persona.ts';
@@ -42,7 +43,7 @@ import { Appraiser } from './appraisal.ts';
 import { AppraisalHistory, frameScene, sceneFor, toAppraisalMessage, eventMatch } from './appraisal-context.ts';
 import { cleanSnapshot } from './context-material.ts';
 import { decideFrame, ruleError, StateRefresh, validateRules, type ObservedEvent } from './cognition.ts';
-import { jevSecretName, jevSource, PERSONA_CONFIG_GROUP, PERSONA_DEFAULTS, COGNITION_CONFIG_GROUP, DREAM_CONFIG_GROUP, GENERAL_CONFIG_GROUP, dreamConfig } from './config.ts';
+import { DEFAULT_IMAGE_QUALITY, jevSecretName, jevSource, PERSONA_CONFIG_GROUP, PERSONA_DEFAULTS, COGNITION_CONFIG_GROUP, DREAM_CONFIG_GROUP, GENERAL_CONFIG_GROUP, dreamConfig } from './config.ts';
 import { discoverCondaPythonOptions } from './conda-environments.ts';
 import { ensureSecretPlaceholder, openSecretFile } from './secret-file.ts';
 import { StateMigration } from './state-migration/index.ts';
@@ -143,6 +144,7 @@ export class ContinuityPersona extends Cormini {
   private wakes: WakeManager | null = null;
   private readonly workers: Subagents;
   private subagentsCore: Core | null = null;
+  private readonly images = new ContextImages(() => this.subagentsCore, () => this.cfg.context.imageQuality ?? DEFAULT_IMAGE_QUALITY);
   private subagentsRunState: () => boolean = () => true;
   private subagentsWorldVisibility: (id: string) => boolean = () => true;
 
@@ -163,6 +165,7 @@ export class ContinuityPersona extends Cormini {
     };
     super(base);
     this.cfg = cfg;
+    this.blobs.virtual = handle => this.images.get(handle);
     this.stateReviewWorlds = opts.worlds ?? [];
     this.cfg.subagents = validateSubagentsDraft(Object.fromEntries(Object.entries(cfg.subagents ?? {})
       .map(([key, value]) => ['subagents.' + key, value])), subagentsConfig());
@@ -299,7 +302,7 @@ export class ContinuityPersona extends Cormini {
     return [
       ...super.declareSessions().map(session => session.id === MAIN ? {
         ...session,
-        tools: () => this.stateReview.wrap(session.tools(), MAIN),
+        tools: () => this.stateReview.wrap(this.images.wrap(session.tools()), MAIN),
         get outputTap() { return session.outputTap ?? internalTap; },
       } : session),
       {
@@ -442,6 +445,7 @@ export class ContinuityPersona extends Cormini {
   }
 
   override onOpening(ctx: { reason: SessionOpeningReason }): void {
+    if (ctx.reason === 'restarted' && this.subagentsCore) this.images.restart(this.subagentsCore.session.records);
     this.stateReview.end(MAIN);
     this.stateReview.begin(MAIN);
     if (ctx.reason === 'cleared') {
@@ -528,6 +532,8 @@ export class ContinuityPersona extends Cormini {
 
   setSubagentsRuntime(core: Core): void {
     this.subagentsCore = core;
+    core.session.onAppend(record => this.images.restore(record));
+    core.session.onReset(records => this.images.reset(records));
     this.subagentsRunState = () => core.loop.getStatus().running;
     this.subagentsWorldVisibility = id => core.isWorldVisible(id);
   }
@@ -571,7 +577,7 @@ export class ContinuityPersona extends Cormini {
     return toolUsageText(asPersonaRole(sessionId), {
       residentCap: this.cfg.memo.residentCap,
       activeCap: this.cfg.memo.activeCap,
-    });
+    }, this.cfg.cognition?.stateReview?.enabled);
   }
 
   /** 各模板占位符此刻的值(纯展示,控制台的旁注用)。`worlds.*` 那几个由各 World 自报。 */
@@ -609,7 +615,7 @@ export class ContinuityPersona extends Cormini {
     const state = this.core?.personaState();
     if (retained.some((m) => !hasRole(m, 'system'))) {
       const previous = state?.dreamHandoffFile;
-      this.dream.schedule(snapshot, background && typeof previous === 'string' ? previous : undefined);
+      this.dream.schedule(originalImages(snapshot), background && typeof previous === 'string' ? previous : undefined);
     }
     try {
       const result = await super.onHandoff(retained, ctx);
@@ -633,14 +639,22 @@ export class ContinuityPersona extends Cormini {
 
   override async onDelivery(ctx: { events: import('cortico/core/types.ts').EventEnvelope[] }): Promise<void> {
     super.onDelivery(ctx);
-    for (const event of ctx.events) {
+    try {
+      await this.assessDelivery(ctx.events);
+    } finally {
+      await this.images.deliver(ctx.events);
+    }
+  }
+
+  private async assessDelivery(events: import('cortico/core/types.ts').EventEnvelope[]): Promise<void> {
+    for (const event of events) {
       if (event.type !== 'qqbot-continuity.sent' || typeof event.meta?.followedText !== 'string') continue;
       const scene = sceneFor(event);
       if (scene.kind === 'unknown') continue;
       this.recordSpeech();
       this.appraisalHistory.add(scene.key, [{ ...toAppraisalMessage(event), text: event.meta.followedText, speaker: 'bot', role: 'bot' }]);
     }
-    const external = ctx.events.filter((event) => event.origin === 'external' && event.type !== HANDOFF_NOTE_TYPE && event.type !== 'qqbot-continuity.sent');
+    const external = events.filter((event) => event.origin === 'external' && event.type !== HANDOFF_NOTE_TYPE && event.type !== 'qqbot-continuity.sent');
     if (external.length === 0) return;
     const astrbot = external.filter(event => event.type === 'astrbot.message');
     const current = astrbot.filter(event => event.meta?.notice !== true).at(-1) ?? astrbot.at(-1);
@@ -712,6 +726,7 @@ export class ContinuityPersona extends Cormini {
   }
 
   async dispose(): Promise<void> {
+    this.images.reset([]);
     this.workers.stop();
     this.stateMigration.stop();
     this.dreamer?.stop();
@@ -719,6 +734,7 @@ export class ContinuityPersona extends Cormini {
   }
 
   onTurnEnded(): void {
+    this.images.restore();
     this.astrbotTurnScene = undefined;
     this.pendingQqDraft = null;
     this.stateReview.end(MAIN);

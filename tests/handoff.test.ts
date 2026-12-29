@@ -46,14 +46,14 @@ it.each(['[sent #reply]', '[draft discarded]', '[send failed]'])(
         message('user', 'An older topic.', { ts: at(-60).toISOString() }),
         functionCall('old', 'qq_draft', '{"text":"old reply"}', { ts: at(-59).toISOString() }),
         functionResult('old', '[draft staged]'),
-        message('user', 'When can we talk?', { ts: at(0).toISOString() }),
+        message('user', 'When can we talk?', { ts: at(0).toISOString(), blobs: [{ handle: 'log:12345678.webp', mime: 'image/webp', fallbackText: 'chart' }] }),
         functionCall('draft', 'qq_draft', '{"text":"This evening."}', { ts: at(7).toISOString() }),
         functionResult('draft', '[draft staged]'),
         functionCall('confirm', 'qq_confirm', '{"decision":"send"}', { ts: at(9).toISOString() }),
         functionResult('confirm', receipt),
       ];
       const before = structuredClone(snapshot);
-      await persona.onHandoff(snapshot, { hardTokens: null });
+      expect((await persona.onHandoff(snapshot, { hardTokens: null })).tail).toEqual([]);
       const recent = external.at(-1)!;
       expect(recent).toContain('最近的一段');
       expect(recent).toContain('When can we talk?');
