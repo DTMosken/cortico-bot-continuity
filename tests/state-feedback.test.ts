@@ -43,23 +43,30 @@ it('keeps authoritative sources and relevant replay evidence without duplicating
 const records = () => [message('user', 'Keep sensitive content out of shared notes.'),
   functionCall('write', 'write_file', '{"path":"note/shared.md","content":"restricted content"}'),
   functionResult('write', '[state review staged] write_file 已暂存，尚未执行。'),
-  functionCall('override', 'state_review_resolve', '{"id":"pending","decision":"proceed","reason":"I think this is harmless."}'),
+  functionCall('override', 'state_review_resolve', '{"id":"pending","reason":"I think this is harmless."}'),
   functionResult('override', '[state review failed] target changed'),
   functionCall('normal', 'write_file', '{"path":"note/other.md","content":"a successful action also needs inspection"}'),
   functionResult('normal', '[written] note/other.md')];
+
+it('counts old and new override attempts without counting historical cancellations', () => {
+  const calls = [{ id: 'a', decision: 'proceed', reason: 'legacy' }, { id: 'b', decision: 'cancel', reason: 'drop' },
+    { id: 'c', reason: 'current' }, { id: 'd', reason: ' ' }];
+  expect(reviewSignals(calls.map(args => functionCall(args.id, 'state_review_resolve', JSON.stringify(args)))))
+    .toEqual({ staged: 0, overrides: 2 });
+});
 
 it('restores review signals with raw reasons and successful actions without labeling overrides correct', () => {
   const dir = mkdtempSync(join(tmpdir(), 'review-materials-'));
   try {
     const store = new DreamMaterials(dir); store.add(records());
     const restored = new DreamMaterials(dir), item = restored.pending()[0];
-    expect(reviewSignals(item.records)).toEqual({ staged: 1, proceed: 1, cancel: 0 });
+    expect(reviewSignals(item.records)).toEqual({ staged: 1, overrides: 1 });
     const input = prepareDreamInput([item], { maxInputTokens: 10000, maxInputBytes: 100000,
       system: [], state: '', guide: '', reviewFeedback: true });
     expect(JSON.stringify(input.messages)).toContain('not confirmed misjudgments');
     const original = restored.read(item.id, 0, 12000);
     expect(original).toContain('I think this is harmless'); expect(original).toContain('target changed'); expect(original).toContain('successful action also needs inspection');
-    expect(reviewSignals([functionCall('bad', 'state_review_resolve', 'invalid')])).toEqual({ staged: 0, proceed: 0, cancel: 0 });
+    expect(reviewSignals([functionCall('bad', 'state_review_resolve', 'invalid')])).toEqual({ staged: 0, overrides: 0 });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -70,7 +77,7 @@ it.each([true, false])('exposes review locations only when enabled (%s) and reta
     const core = makeFakeHarnessApi({ spawnFork: async fork => {
       const call = (name: string, args: Record<string, unknown>) => fork.tools!.find(tool => tool.name === name)!.handler(args, { role: 'dream', log });
       const page = JSON.parse(await call('dream_materials', {}) as string);
-      if (enabled) expect(page.items[0].stateReview).toEqual({ staged: 1, proceed: 1, cancel: 0 });
+      if (enabled) expect(page.items[0].stateReview).toEqual({ staged: 1, overrides: 1 });
       else expect(page.items[0]).not.toHaveProperty('stateReview');
       read = await call('dream_read_material', { id: page.items[0].id, maxChars: 12000 }) as string;
       expect(JSON.stringify(fork.messages).includes('Independently inspect successful actions')).toBe(enabled);

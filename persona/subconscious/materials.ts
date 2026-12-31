@@ -21,15 +21,16 @@ function sameImage(a: UnreadImage, b: UnreadImage): boolean {
     && (a.partIndex !== undefined || a.handle === b.handle);
 }
 
-/** Counts attempts in original records; neither a proceed nor a cancellation is a correctness label. */
-export function reviewSignals(records: readonly ContextRecord[]): { staged: number; proceed: number; cancel: number } {
-  const signals = { staged: 0, proceed: 0, cancel: 0 };
+/** Count requests to execute staged actions, including those that later failed. */
+export function reviewSignals(records: readonly ContextRecord[]): { staged: number; overrides: number } {
+  const signals = { staged: 0, overrides: 0 };
   for (const record of records) {
     if (record.item.type === 'function_call_output' && textOf(record).startsWith('[state review staged]')) signals.staged++;
     if (record.item.type !== 'function_call' || record.item.name !== 'state_review_resolve') continue;
     try {
       const args = JSON.parse(record.item.arguments);
-      if (args?.decision === 'proceed' || args?.decision === 'cancel') signals[args.decision as 'proceed' | 'cancel']++;
+      if (typeof args?.id === 'string' && typeof args.reason === 'string' && args.reason.trim()
+        && (args.decision === undefined || args.decision === 'proceed')) signals.overrides++;
     } catch { /* Malformed historical calls remain available in the original material. */ }
   }
   return signals;
@@ -175,10 +176,15 @@ export function prepareDreamInput(materials: Material[], options: {
   internImage?: (bytes: Uint8Array, mime: string) => BlobRef;
   system: ContextRecord[]; guide: string; state: string; reviewFeedback?: boolean;
 }): { messages: ContextRecord[]; materialIds: string[]; included: string[]; omitted: string[]; unreadImages: UnreadMaterialImages[]; archivedImages: UnreadMaterialImages[]; inputTokens: number; inputBytes: number; stateTokens: number } {
-  const signals = options.reviewFeedback ? materials.map(material => reviewSignals(material.records)).reduce((sum, item) => ({ staged: sum.staged + item.staged, proceed: sum.proceed + item.proceed, cancel: sum.cancel + item.cancel }), { staged: 0, proceed: 0, cancel: 0 }) : { staged: 0, proceed: 0, cancel: 0 };
+  const signals = { staged: 0, overrides: 0 };
+  if (options.reviewFeedback) for (const material of materials) {
+    const item = reviewSignals(material.records);
+    signals.staged += item.staged;
+    signals.overrides += item.overrides;
+  }
   const guide = message('user', [options.guide, `[system/continuity-state]\n${options.state}`,
     `Original material queue: ${materials.length} unprocessed pieces. This dream covers the oldest batch that fits the input budget. dream_materials lists only this batch; later materials remain for another batch.`,
-    ...(options.reviewFeedback && (signals.staged || signals.proceed || signals.cancel) ? [`STATE review signals in the retained queue: ${JSON.stringify(signals)}. These are receipt/resolve-attempt counts, not confirmed misjudgments. dream_materials indexes signals for readable materials in this batch.`] : []),
+    ...(signals.staged || signals.overrides ? [`STATE review signals in the retained queue: ${JSON.stringify(signals)}. These are receipt/resolve-attempt counts, not confirmed misjudgments. dream_materials indexes signals for readable materials in this batch.`] : []),
     ...(materials.length ? [`First queued material: ${materials[0]!.id}. If its body does not fit above, use dream_read_material in bounded ranges to read it. Local retained materials remain readable when their World is hidden or disconnected.`] : []),
     ...(materials[0]?.handoffFile ? [`Previous handoff for the first material: ${materials[0].handoffFile}. dream_materials lists available handoff paths.`] : []),
   ].filter(Boolean).join('\n\n'));
