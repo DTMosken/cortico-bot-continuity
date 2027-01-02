@@ -55,6 +55,9 @@ export function memoCapGuard(ws: GitWorkspaceMemory, memo: MemoTiers, destRel: s
 }
 
 export function toolUsageText(role: PersonaRole, caps: { residentCap: number; activeCap: number }, stateReview = false): string {
+  const reviewGuide = stateReview ? [
+    '* When STATE stages an action, call the desired tool directly to revise it or do something else. A new message, write or action in a later response replaces the pending action and follows the applicable review rules. Reads keep it pending. Ending the turn discards it. Use `state_review_resolve(id, reason)` only to execute the original action unchanged. Skipped calls are never replayed.',
+  ] : [];
   switch (role) {
     case 'subagent':
       return 'Memory is read-only. Use assigned read tools and return proposed changes in result.';
@@ -64,7 +67,7 @@ export function toolUsageText(role: PersonaRole, caps: { residentCap: number; ac
         '* Run independent tool calls in parallel when possible.',
         '* External speech arrives in `external_event_frame` deliveries. User messages are internal machinery: ticks, wakes and notices.',
         '* When a casual reply needs no follow-up, call the sending tool and then `end_turn` in the same response. If you need the receipt to decide what to do next, wait for it.',
-        ...(stateReview ? ['* If a STATE receipt allows a rewrite, use the same sending tool in your very next response, changing only `text`. The revision replaces the staged message and is reviewed again. To drop it, end the turn. To send unchanged, use `state_review_resolve` with `proceed` and a reason. Cancel first for other changes.'] : []),
+        ...reviewGuide,
         '* Call `end_turn` when done. A response without tool calls also ends the turn.',
         '* Direct output is private thought. To communicate, use the World speaking tools and follow their sending flow.',
         '* `note/` holds long-term notes, read on demand. Organize `note/library/` as you choose.',
@@ -78,6 +81,7 @@ export function toolUsageText(role: PersonaRole, caps: { residentCap: number; ac
       return [
         'You are the only rewriter of this workspace: read, write, append, edit, move and delete are all open to you, CONSTITUTION.md included.',
         '',
+        ...reviewGuide,
         '* `edit_file` requires `old_string` to match exactly once; for large changes, replace the whole file with `write_file`',
         `* memo tiers are plain folders you keep in shape with \`move_file\` (${caps.residentCap} resident shown in the waking prefix, up to ${caps.activeCap} in \`active/\`, cold storage in \`archived/\`); caps are enforced when writing, so move a file down before overfilling a tier`,
         '* Renaming discipline: when adjusting filenames (alias strings) under `people/`, never drop an alias that could still be used to find someone — a rename that breaks the retrieval path is the violation, not the rename itself',

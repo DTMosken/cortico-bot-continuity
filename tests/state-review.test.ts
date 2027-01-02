@@ -60,7 +60,7 @@ function fixture(options: { legacy?: boolean; enabled?: boolean; root?: string; 
       readOverride: () => options.virtual ?? null, prefixResidentFiles: () => [] }), review.updateTool(), review.resolveTool(),
     { name: 'end_turn', description: 'End turn.', tags: ['flow'], endsTurn: true, parameters: {}, handler: async () => '[ended]' }, ...extra,
   ], role);
-  const call = async (name: string, args: Record<string, unknown>, role = 'dream', extra: ToolDef[] = []) => receipt(await tools(role, extra).find(tool => tool.name === name)!.handler(args, { role, log: nullLogger() }));
+  const call = async (name: string, args: Record<string, unknown>, role = 'dream', extra: ToolDef[] = [], round = 1) => receipt(await tools(role, extra).find(tool => tool.name === name)!.handler(args, { role, round, log: nullLogger() }));
   return { root, memory, statePath, cfg, review, tools, call, requests, injected, appraiser,
     choice: (next: string) => { choice = next; }, currentChoice: () => choice, fail: (next: boolean) => { failed = next; }, isFailed: () => failed };
 }
@@ -153,20 +153,22 @@ it('keeps earlier complete evidence when a newer receipt cannot fit the evidence
   ]);
 });
 
-it('stages before writes, permits reads, blocks later side effects and consumes a proceed only once', async () => {
+it('stages before writes, permits reads, blocks later side effects and executes the original action only once', async () => {
   const f = fixture();
   const reminder = await f.call('write_file', { path: 'note/a.md', content: 'first' });
   const id = staged(reminder);
-  expect(reminder).toContain('通过 state_review_resolve 取消或填写理由后坚持执行。修改时先取消，再用原工具提交新参数。');
+  expect(reminder).toContain('state_review_resolve(id, reason)');
+  expect(reminder).not.toMatch(/decision|cancel|先取消/u);
   expect(reminder.match(/尚未执行/gu)).toHaveLength(1);
   expect(reminder).not.toMatch(/不评分|任意非空|not evaluated/u);
   expect(f.memory.exists('note/a.md')).toBe(false);
   expect(await f.call('write_file', { path: 'note/later.md', content: 'later' })).toContain('preceding action');
   expect(await f.call('read_file', { path: 'state/STATE.md' })).toBe(f.memory.readFile('state/STATE.md'));
-  expect(await f.call('state_review_resolve', { id, decision: 'proceed', reason: ' ' })).toContain('nonempty');
-  expect(await f.call('state_review_resolve', { id, decision: 'proceed', reason: 'x' })).toContain('[written]');
+  expect(await f.call('state_review_resolve', { id, reason: ' ' })).toContain('nonempty');
+  expect(await f.call('state_review_resolve', { id, reason: 'x' })).toContain('waiting');
+  expect(await f.call('state_review_resolve', { id, reason: 'x' }, 'dream', [], 2)).toContain('[written]');
   expect(f.memory.readFile('note/a.md')).toBe('first'); expect(f.memory.exists('note/later.md')).toBe(false);
-  expect(await f.call('state_review_resolve', { id, decision: 'proceed', reason: 'x' })).toContain('expired');
+  expect(await f.call('state_review_resolve', { id, reason: 'x' })).toContain('expired');
   f.choice('allow'); await f.call('write_file', { path: 'note/later.md', content: 'resubmitted' });
   expect(f.memory.readFile('note/later.md')).toBe('resubmitted'); expect(f.requests).toHaveLength(2);
 });
@@ -210,13 +212,24 @@ it('does not use a partial STATE read or another session read to authorize an im
   expect(await f.call('update_state', { ...args, expectedRevision: f.review.documents.read().revision })).toContain('[written]');
 });
 
-it('cancel permits a revised action and end_turn clears pending actions', async () => {
-  const f = fixture(); let id = staged(await f.call('write_file', { path: 'note/a.md', content: 'old' }));
-  expect(await f.call('state_review_resolve', { id, decision: 'cancel' })).toContain('Nothing executed');
-  id = staged(await f.call('write_file', { path: 'note/a.md', content: 'new' }));
-  await f.call('end_turn', {});
-  expect(await f.call('state_review_resolve', { id, decision: 'proceed', reason: 'x' })).toContain('expired');
-  expect(f.memory.exists('note/a.md')).toBe(false); expect(f.requests).toHaveLength(2);
+it('accepts only id and reason, replaces a write with a different tool and drops it at turn end', async () => {
+  const f = fixture();
+  const resolver = f.review.resolveTool();
+  expect(resolver.parameters).toMatchObject({ required: ['id', 'reason'], additionalProperties: false });
+  expect(Object.keys(resolver.parameters.properties!)).toEqual(['id', 'reason']);
+  expect(resolver.description).not.toMatch(/decision|cancel/i);
+  const id = staged(await f.call('write_file', { path: 'note/a.md', content: 'old' }));
+  for (const decision of ['cancel', 'proceed']) {
+    expect(await f.call('state_review_resolve', { id, decision, reason: 'legacy' }, 'dream', [], 2)).toContain('Nothing executed');
+  }
+  expect(await f.call('state_review_resolve', { id }, 'dream', [], 2)).toContain('nonempty');
+  await f.call('read_file', { path: 'state/STATE.md' }, 'dream', [], 3);
+  const next = staged(await f.call('append_file', { path: 'note/b.md', content: 'new' }, 'dream', [], 4));
+  expect(await f.call('state_review_resolve', { id, reason: 'x' })).toContain('expired');
+  await f.call('end_turn', {}, 'dream', [], 5);
+  expect(await f.call('state_review_resolve', { id: next, reason: 'x' })).toContain('expired');
+  expect(f.memory.exists('note/a.md')).toBe(false);
+  expect(f.memory.exists('note/b.md')).toBe(false);
 });
 
 function stagedChat(role = 'main') {
@@ -236,55 +249,73 @@ function stagedChat(role = 'main') {
 it('reviews each rewrite again and only keeps the latest staged message', async () => {
   const f = stagedChat();
   const initial = await f.call(1, { to: 'a', text: 'original', reply_to: '1' });
-  expect(initial).toContain('只改 text');
+  expect(initial).toContain('直接调用相应工具');
   f.choice('insufficient');
   const revised = await f.call(2, { reply_to: '1', to: 'a', text: 'revision' });
   expect(staged(revised)).not.toBe(staged(initial));
   expect(await f.call(2, {}, 'end_turn')).toContain('skipped');
-  expect(await f.call(3, { id: staged(initial), decision: 'proceed', reason: 'x' }, 'state_review_resolve')).toContain('expired');
+  expect(await f.call(3, { id: staged(initial), reason: 'x' }, 'state_review_resolve')).toContain('expired');
   expect(f.sent).toEqual([]);
   f.choice('allow');
   expect(await f.call(3, { to: 'a', reply_to: '1', text: 'final' })).toBe('[sent]');
   expect(await f.call(3, {}, 'end_turn')).toBe('[ended]');
-  expect(await f.call(3, { id: staged(revised), decision: 'proceed', reason: 'x' }, 'state_review_resolve')).toContain('expired');
+  expect(await f.call(3, { id: staged(revised), reason: 'x' }, 'state_review_resolve')).toContain('expired');
   expect(f.sent).toEqual(['final']);
   expect(f.requests).toHaveLength(3);
 });
 
-it('limits direct revisions to changed text, the original destination and the next response', async () => {
-  const f = stagedChat();
-  const args = { to: 'a', reply_to: '1', text: 'original' };
-  const id = staged(await f.call(1, args));
-  const next = { ...args, text: 'new' };
+it.each([
+  ['main', 'chat_send', { to: 'a', text: 'new' }],
+  ['main', 'chat_send', { to: 'b', image: 'other', text: 'original' }],
+  ['main', 'other_send', { text: 'original' }],
+  ['main', 'qq_draft', { text: 'draft' }],
+  ['dream', 'chat_send', { text: 'new' }],
+] as const)('replaces staged speech in a later response with %s %s %j', async (role, tool, args) => {
+  const f = stagedChat(role);
+  const id = staged(await f.call(1, { reply_to: '1', text: 'original' }));
   f.choice('allow');
-  expect(await f.call(1, next)).toContain('waiting');
-  for (const change of [{ to: 'b' }, { reply_to: '2' }, { image: 'other' }, { text: ' original ' }, { text: ' ' }]) {
-    expect(await f.call(2, { ...next, ...change })).toContain('waiting');
-  }
-  expect(await f.call(2, next, 'other_send')).toContain('waiting');
-  expect(await f.call(2, {}, 'end_turn')).toContain('skipped');
-  expect(await f.call(3, next)).toContain('waiting');
-  expect(f.requests).toHaveLength(1);
+  expect(await f.call(1, args, tool)).toContain('waiting');
   expect(f.sent).toEqual([]);
-  expect(await f.call(3, { id, decision: 'cancel' }, 'state_review_resolve')).toContain('cancelled');
-  expect(await f.call(3, next)).toBe('[sent]');
+  expect(await f.call(3, args, tool)).toBe('[sent]');
+  expect(await f.call(3, { id, reason: 'x' }, 'state_review_resolve')).toContain('expired');
+  expect(f.sent).toEqual([args.text]);
+  expect(f.requests).toHaveLength(2);
 });
 
-it.each([['main', 'qq_draft'], ['dream', 'chat_send']])('keeps explicit cancellation for %s %s', async (role, tool) => {
-  const f = stagedChat(role);
-  expect(await f.call(1, { text: 'first' }, tool)).toContain('修改时先取消');
-  expect(await f.call(2, { text: 'second' }, tool)).toContain('waiting');
+it('preserves a pending write across reads and replaces it even when the new action skips review', async () => {
+  const f = fixture();
+  const extra: ToolDef[] = [{ name: 'surface', tags: ['flow'], description: '', parameters: {}, handler: async () => '[confirmed]' }];
+  const id = staged(await f.call('write_file', { path: 'note/a.md', content: 'old' }));
+  expect(await f.call('surface', {}, 'dream', extra)).toContain('waiting');
+  expect(await f.call('read_file', { path: 'state/STATE.md' }, 'dream', [], 2)).toContain('Current concern.');
+  expect(await f.call('write_file', { path: 'note/a.md', content: 'old' }, 'dream', [], 3)).toContain(id);
+  expect(await f.call('surface', {}, 'dream', extra, 4)).toBe('[confirmed]');
+  expect(await f.call('state_review_resolve', { id, reason: 'x' }, 'dream', [], 5)).toContain('expired');
+  expect(f.requests).toHaveLength(1);
+  expect(f.memory.exists('note/a.md')).toBe(false);
+});
+
+it('does not treat an identical resubmission as permission to execute', async () => {
+  const f = stagedChat();
+  const args = { to: 'a', text: 'original' };
+  const id = staged(await f.call(1, args));
+  f.choice('allow');
+  expect(await f.call(2, args)).toContain('state_review_resolve');
+  expect(await f.call(2, {}, 'end_turn')).toContain('skipped');
   expect(f.sent).toEqual([]);
+  expect(await f.call(3, { id, reason: 'x' }, 'state_review_resolve')).toBe('[sent]');
+  expect(f.sent).toEqual(['original']);
+  expect(f.requests).toHaveLength(1);
 });
 
 it('rejects stale file and STATE versions, isolates role IDs and clears the pause on invalidation', async () => {
   const f = fixture(); let id = staged(await f.call('write_file', { path: 'note/a.md', content: 'old' }));
-  expect(await f.call('state_review_resolve', { id, decision: 'cancel' }, 'main')).toContain('expired');
+  expect(await f.call('state_review_resolve', { id, reason: 'x' }, 'main')).toContain('expired');
   f.memory.writeFileAtomic('note/a.md', 'outside');
-  expect(await f.call('state_review_resolve', { id, decision: 'proceed', reason: 'x' })).toContain('changed');
+  expect(await f.call('state_review_resolve', { id, reason: 'x' }, 'dream', [], 2)).toContain('changed');
   id = staged(await f.call('append_file', { path: 'note/a.md', content: 'old' }));
   f.memory.writeFileAtomic('state/STATE.md', renderState({ text: 'New', constraints: [] }));
-  expect(await f.call('state_review_resolve', { id, decision: 'proceed', reason: 'x' })).toContain('changed');
+  expect(await f.call('state_review_resolve', { id, reason: 'x' }, 'dream', [], 2)).toContain('changed');
   expect(await f.call('append_file', { path: 'note/a.md', content: 'new' })).toContain('[appended]');
 });
 
@@ -373,7 +404,7 @@ it('persists one legacy migration notice without an automatic Dream task and acc
 it('keeps malformed STATE visible, stages oversized input and preserves original write guards on proceed', async () => {
   const f = fixture(); const id = staged(await f.call('write_file', { path: 'CORE.md', content: 'x'.repeat(10000) }));
   expect(f.requests).toHaveLength(0);
-  expect(await f.call('state_review_resolve', { id, decision: 'proceed', reason: 'x' })).toContain('read-only');
+  expect(await f.call('state_review_resolve', { id, reason: 'x' }, 'dream', [], 2)).toContain('read-only');
   const raw = 'Keep\n## Action constraints\nbroken'; f.memory.writeFileAtomic('state/STATE.md', raw);
   expect(f.review.text('dream')).toBe(raw);
   expect(await f.call('write_file', { path: 'note/a.md', content: 'a' })).toContain('[written]'); expect(f.requests).toHaveLength(0);
@@ -382,7 +413,7 @@ it('keeps malformed STATE visible, stages oversized input and preserves original
 it('cancels pending work on disable while a turn keeps its original setting until it ends', async () => {
   const f = fixture(); const id = staged(await f.call('write_file', { path: 'note/a.md', content: 'a' }));
   f.cfg.cognition!.stateReview!.enabled = false; f.review.changed();
-  expect(await f.call('state_review_resolve', { id, decision: 'proceed', reason: 'x' })).toContain('expired');
+  expect(await f.call('state_review_resolve', { id, reason: 'x' })).toContain('expired');
   f.review.end('dream'); await f.call('write_file', { path: 'note/a.md', content: 'new' });
   expect(f.memory.readFile('note/a.md')).toBe('new'); expect(f.requests).toHaveLength(1);
 });
@@ -454,7 +485,7 @@ it.each([true, false])('ends successful replies immediately but lets the next re
     llm.fallback = () => {
       const receipts = llm.calls.at(-1)!.messages.filter(m => m.role === 'tool').map(m => m.content ?? '');
       const id = staged(receipts.find(text => text.startsWith('[state review staged]'))!);
-      return toolReply([{ name: 'state_review_resolve', args: { id, decision: 'proceed', reason: 'Reviewed the reply.' } }, end]);
+      return toolReply([{ name: 'state_review_resolve', args: { id, reason: 'Reviewed the reply.' } }, end]);
     };
     core.loop.injectInternal('Review this reply.', 'test');
     await idle(before);
@@ -470,7 +501,10 @@ it.each([true, false])('ends successful replies immediately but lets the next re
     await idle(rewrite);
     expect(llm.calls).toHaveLength(rewrite + 2);
     expect(sent.slice(5)).toEqual(['corrected']);
-    expect(f.persona.toolUsageText('main')).toContain('changing only `text`');
+    for (const role of ['main', 'dream']) {
+      expect(f.persona.toolUsageText(role)).toContain('state_review_resolve(id, reason)');
+      expect(f.persona.toolUsageText(role)).not.toContain('Cancel first');
+    }
     f.cfg.cognition!.stateReview!.enabled = false;
     expect(f.persona.toolUsageText('main')).not.toContain('state_review_resolve');
   } finally { await core.stop(); }
@@ -481,6 +515,9 @@ it('exposes the live STATE catalogue only in enabled Dream sessions with main an
   const query = f.persona.declareSessions().find(session => session.id === 'dream')!.tools().find(tool => tool.name === 'state_review_tools')!;
   expect(f.persona.declareSessions().find(session => session.id === 'main')!.tools().some(tool => tool.name === query.name)).toBe(false);
   const catalogue = JSON.parse(receipt(await query.handler({}, { role: 'dream', log: nullLogger() })));
+  const details = JSON.parse(receipt(await query.handler({ names: ['state_review_resolve'] }, { role: 'dream', log: nullLogger() })));
+  expect(details.tools[0]).toMatchObject({ sessions: ['main', 'dream'], parameters: { required: ['id', 'reason'] } });
+  expect(JSON.stringify(details.tools[0])).not.toMatch(/decision|cancel/i);
   expect(catalogue.tools.find((tool: any) => tool.name === 'update_state').sessions).toEqual(['dream']);
   expect(catalogue.tools.find((tool: any) => tool.name === 'subagent_spawn').sessions).toEqual(['main']);
   expect(catalogue.tools.find((tool: any) => tool.name === 'read_file').sessions).toEqual(['main', 'dream']);
@@ -564,7 +601,7 @@ it.each([false, true])('stops later writes after staging and expires the ID at r
       expect(receipts).toContain(f.memory.readFile('state/STATE.md'));
       return toolReply([{ name: 'end_turn' }]);
     }
-    if (step === 3) return toolReply([{ name: 'state_review_resolve', args: { id, decision: 'proceed', reason: 'x' } }]);
+    if (step === 3) return toolReply([{ name: 'state_review_resolve', args: { id, reason: 'x' } }]);
     return toolReply([{ name: 'end_turn' }]);
   };
   const core = new Core({ config: f.cfg, rootDir: f.root, memoryDir: f.memory.memoryDir, dataDir: join(f.root, 'data'), secret: () => '' }, { persona: f.persona, worlds: [], llm });
@@ -595,10 +632,11 @@ it('keeps QQ draft barriers, reviews actual draft content and retains the origin
   f.choice('remind'); let id = staged(await f.call('qq_confirm', { decision: 'send' }, 'dream', extra));
   expect(f.requests.at(-1)!.action.draft.text).toBe('The actual message.');
   expect(f.requests.at(-1)!.action.context.recentDialogue[0].text).toBe('Keep useful dates.');
-  expect(await f.call('state_review_resolve', { id, decision: 'proceed', reason: 'x' })).toContain('send denied'); expect(sent).toEqual([]);
+  expect(await f.call('state_review_resolve', { id, reason: 'x' }, 'dream', [], 2)).toContain('send denied'); expect(sent).toEqual([]);
   permission = true; id = staged(await f.call('qq_confirm', { decision: 'send' }, 'dream', extra));
-  await f.call('qq_confirm', { decision: 'cancel' }, 'dream', extra);
-  expect(await f.call('state_review_resolve', { id, decision: 'proceed', reason: 'x' })).toContain('changed'); expect(sent).toEqual([]);
+  await f.call('qq_confirm', { decision: 'cancel' }, 'dream', extra, 2);
+  expect(draft).toBe('');
+  expect(await f.call('state_review_resolve', { id, reason: 'x' }, 'dream', [], 3)).toContain('expired'); expect(sent).toEqual([]);
 });
 
 it('keeps ordinary STATE stable across review failures and recovery without injecting constraints', async () => {
@@ -698,7 +736,7 @@ it.each([undefined, 'external/images/'])('rejects stale save_blob destinations u
   const stored = f.memory.blobs.put('image.bin', original, 'application/octet-stream');
   const id = staged(await f.call('save_blob', { handle: 'log:0123456789', path: 'image.bin' }, 'dream', [tool]));
   const changed = new Uint8Array([9, 8, 7]); f.memory.blobs.put('image.bin', changed, 'application/octet-stream');
-  expect(await f.call('state_review_resolve', { id, decision: 'proceed', reason: 'x' })).toContain('changed');
+  expect(await f.call('state_review_resolve', { id, reason: 'x' }, 'dream', [], 2)).toContain('changed');
   expect(Array.from(f.memory.blobs.get(stored)!.bytes)).toEqual(Array.from(changed));
 });
 
@@ -775,7 +813,7 @@ it('reviews per-run Dream material tools when a read scope explicitly includes t
     step++;
     const last = llm.calls.at(-1)!.messages.at(-1)!.content ?? '';
     if (step === 1) return toolReply([{ name: 'dream_materials' }]);
-    if (step === 2 || step === 4) return toolReply([{ name: 'state_review_resolve', args: { id: staged(last), decision: 'proceed', reason: 'x' } }]);
+    if (step === 2 || step === 4) return toolReply([{ name: 'state_review_resolve', args: { id: staged(last), reason: 'x' } }]);
     if (step === 3) {
       materialId = JSON.parse(last.split('\n')[0]).items[0].id;
       return toolReply([{ name: 'dream_read_material', args: { id: materialId, maxChars: 12 } }]);

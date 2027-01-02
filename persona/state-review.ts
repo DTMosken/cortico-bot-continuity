@@ -14,25 +14,20 @@ import { retryBusy } from 'cortico/core/fs-busy.ts';
 
 export const RESOLVE_STATE_SPEC: ToolSpec = {
   name: 'state_review_resolve', tags: ['flow'],
-  description: 'Use proceed with a reason to execute the unchanged action once, or cancel to discard it. In main, when the receipt allows a rewrite, call the same sending tool in the very next response changing only text. This replaces the staged message and triggers a fresh review without cancel. For other changes, cancel first. Ending the turn discards pending actions. Skipped calls are never replayed.',
-  parameters: { type: 'object', properties: {
-    id: { type: 'string' }, decision: { type: 'string', enum: ['cancel', 'proceed'] }, reason: { type: 'string' },
-  }, required: ['id', 'decision'] },
+  description: 'Execute a staged action unchanged once. Explain why it should go ahead despite the flagged constraints. For a revision or a different action, call the desired tool directly in a later response. Reads keep the pending action. Ending the turn discards it.',
+  parameters: { type: 'object', additionalProperties: false, properties: {
+    id: { type: 'string', description: 'Staged ID from the STATE review receipt.' },
+    reason: { type: 'string', minLength: 1, description: 'Why the original action should go ahead despite the flagged constraints.' },
+  }, required: ['id', 'reason'] },
 };
 
 interface TurnReview { enabled: boolean; failed: boolean; needsReceiptRound?: number }
 interface Metadata { migrationNotified: boolean; migrationPending: boolean; outageNotified: boolean; scopeMigrationNotified?: boolean }
 interface Pending {
   id: string; role: string; tool: ToolDef; args: Record<string, unknown>; stateRevision: string;
-  targetRevision: string; target: () => string; rewriteRound?: number;
+  targetRevision: string; target: () => string; round?: number;
 }
 
-function revisesMessage(item: Pending, tool: ToolDef, args: Record<string, unknown>, round?: number): boolean {
-  if (round === undefined || round !== item.rewriteRound || tool.name !== item.tool.name || !tool.tags.includes('speak')) return false;
-  const { text, ...rest } = args;
-  const { text: original, ...previous } = item.args;
-  return typeof text === 'string' && !!text.trim() && text.trim() !== String(original).trim() && isDeepStrictEqual(rest, previous);
-}
 interface ReviewOptions {
   memory: GitWorkspaceMemory; appraiser: Appraiser; enabled: () => boolean; core: () => CoreApi | null;
   speechContext: (name: string, args: Record<string, unknown>) => { scene?: string | null; target?: unknown; recentDialogue: unknown[] };
@@ -168,11 +163,20 @@ export class StateReview {
     this.checkMigration(this.documents.read(), this.options.enabled());
     this.options.core()?.injectInternal(`[system/state-review] 审核已${this.options.enabled() ? '开启，下轮 turn 或下次 Dream 生效' : '关闭，未执行的暂存已取消，需要时请重新提交'}；工具显示随现有前缀／工具表刷新更新。`, 'state-review');
   }
+
+  private stagedThisRound(role: string, round: number): boolean {
+    return [...this.pending.values()].some(item => item.role === role && item.round === round);
+  }
+
+  private discardPending(role: string): void {
+    for (const [id, item] of this.pending) if (item.role === role) this.pending.delete(id);
+  }
+
   end(role: string): void {
     this.turns.delete(role);
     this.stateReads.delete(role);
     this.stateReadRanges.delete(role);
-    for (const [id, pending] of this.pending) if (pending.role === role) this.pending.delete(id);
+    this.discardPending(role);
     if (role === 'main') this.draft = null;
   }
 
@@ -194,15 +198,18 @@ export class StateReview {
     return { ...RESOLVE_STATE_SPEC, handler: async (args, context) => {
       const item = typeof args.id === 'string' ? this.pending.get(args.id) : undefined;
       if (!item || item.role !== context.role) return '[state review failed] Unknown or expired staged ID in this session; resubmit the original tool if needed.';
-      if (args.decision !== 'proceed' && args.decision !== 'cancel') return '[state review failed] Use cancel or proceed.';
-      if (args.decision === 'cancel') { this.pending.delete(item.id); return '[state review cancelled] Nothing executed; resubmit changed actions using the original tool.'; }
-      if (typeof args.reason !== 'string' || !args.reason.trim()) return '[state review failed] A nonempty reason for proceeding is required.';
+      if (Object.keys(args).some(key => key !== 'id' && key !== 'reason')) return '[state review failed] Only id and reason are accepted. Nothing executed.';
+      if (typeof args.reason !== 'string' || !args.reason.trim()) return '[state review failed] A nonempty reason is required to execute the original action.';
+      if (context.round !== undefined && this.stagedThisRound(context.role, context.round)) {
+        return '[state review waiting] Read the receipt before acting in a later response.';
+      }
       if (context.signal?.aborted) return '[state review failed] Call aborted.';
       if (!this.options.enabled() || this.documents.read().revision !== item.stateRevision || item.target() !== item.targetRevision || !this.available(item.tool, context.role)) {
         this.pending.delete(item.id);
         return '[state review failed] Mode, STATE, target or tool availability changed. Read current content and resubmit.';
       }
-      this.pending.delete(item.id);
+      if (effects(item.tool)) this.discardPending(context.role);
+      else this.pending.delete(item.id);
       return this.execute(item.tool, item.args, context);
     } };
   }
@@ -218,16 +225,19 @@ export class StateReview {
       const turn = this.turns.get(role)!;
       const constraints = this.reviewing(role, snapshot) && !bypassesStateReview(tool, args)
         ? snapshot.constraints.filter(rule => appliesTo(rule, role, tool)) : [];
-      let replaced: Pending | undefined;
-      if (effects(tool) && !(tool.name === 'qq_confirm' && args.decision === 'cancel')) {
-        const pending = [...this.pending.values()].filter(item => item.role === role);
-        if (pending.length === 1 && constraints.length && pending[0].stateRevision === snapshot.revision
-          && revisesMessage(pending[0], tool, args, context.round)) {
-          replaced = pending[0];
-        } else if (pending.length) {
-          if (tool.tags.includes('speak')) turn.needsReceiptRound = context.round;
-          return '[state review waiting] A preceding action is staged. Nothing executed. Use state_review_resolve to cancel or proceed with a reason before retrying other actions.';
+      // Flow tools such as schedule_wake and surface can commit changes without a STATE check.
+      if (this.pending.size && (effects(tool) || (tool.tags.includes('flow') && tool.name !== 'end_turn'))) {
+        if (context.round !== undefined && this.stagedThisRound(role, context.round)) {
+          return '[state review waiting] A preceding action is staged. This call was skipped. Submit it in a later response if still needed.';
         }
+        const unchanged = [...this.pending.values()].find(item =>
+          item.role === role && item.tool.name === tool.name && isDeepStrictEqual(item.args, args)
+          && item.stateRevision === snapshot.revision && item.target() === item.targetRevision);
+        if (unchanged) {
+          turn.needsReceiptRound = context.round;
+          return `[state review waiting] To execute the original action, call state_review_resolve with id ${unchanged.id} and a reason. For a different action, call its tool directly.`;
+        }
+        this.discardPending(role);
       }
       if (!constraints.length) return this.execute(tool, args, context);
       const prepared = this.prepare(tool, args, role, readReview);
@@ -235,7 +245,6 @@ export class StateReview {
       const assessment = await this.options.appraiser.reviewAction(prepared.action, constraints, prepared.history, undefined, context.log.child('state-review'));
       if (context.signal?.aborted || this.turns.get(role) !== turn) return '[state review stopped] Turn ended; nothing executed.';
       if (this.documents.read().revision !== snapshot.revision || prepared.target() !== targetRevision || !this.available(tool, role)) return '[state review stopped] STATE, target or tool availability changed during review. Read current content and resubmit.';
-      if (replaced && !this.pending.delete(replaced.id)) return '[state review stopped] Staged message expired during review. Nothing executed.';
       if (assessment.kind === 'unavailable') {
         const wasFailed = !!this.failureReason;
         turn.failed = true; this.failureReason = assessment.reason;
@@ -259,10 +268,7 @@ export class StateReview {
       if (!this.options.enabled()) return '[state review stopped] Review was disabled; nothing executed. Resubmit if still needed.';
       const id = randomUUID();
       turn.needsReceiptRound = context.round;
-      const rewriteRound = role === 'main' && context.round !== undefined && tool.tags.includes('speak')
-        && tool.name !== 'qq_draft' && tool.name !== 'qq_confirm' && typeof args.text === 'string' && args.text.trim()
-        ? context.round + 1 : undefined;
-      this.pending.set(id, { id, role, tool, args: structuredClone(args), stateRevision: snapshot.revision, targetRevision, target: prepared.target, rewriteRound });
+      this.pending.set(id, { id, role, tool, args: structuredClone(args), stateRevision: snapshot.revision, targetRevision, target: prepared.target, round: context.round });
       const findings = conflicts.map(rule => {
         const choice = assessment.kind === 'reviewed' ? assessment.choices[rule.id] : 'insufficient';
         return `- ${rule.id}（${choice === 'remind' ? '疑似冲突' : '信息不足'}）：${rule.instruction}`
@@ -271,9 +277,7 @@ export class StateReview {
       return `[state review staged] ${tool.name} 已暂存，尚未执行。\n`
         + `暂存 ID：${id}\n待核对的约束：\n${findings.join('\n')}\n`
         + (assessment.kind === 'insufficient' ? `审核信息不足：${assessment.reason}\n` : '')
-        + (rewriteRound !== undefined
-          ? '改稿时，下一次响应直接用同一工具，只改 text，其他参数保持原样。新稿替换旧稿并重新审核，无需先取消。放弃可直接结束回合。原样发送须用 state_review_resolve 选择 proceed 并针对上述约束说明理由。其他修改先用 cancel 取消。'
-          : '如需坚持执行，请先针对上述约束说明理由。通过 state_review_resolve 取消或填写理由后坚持执行。修改时先取消，再用原工具提交新参数。');
+        + '修改或改做其他事时，直接调用相应工具。后续响应中的新发言、写入或操作会替换暂存并按适用约束审核。读取保留暂存，结束回合即放弃。仅在坚持原样执行时调用 state_review_resolve(id, reason)，针对上述约束说明理由。';
     } });
     const end = role === 'main' && reviewed.find(tool => tool.name === 'end_turn');
     if (end) {

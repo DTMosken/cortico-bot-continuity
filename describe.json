@@ -803,27 +803,24 @@
     },
     {
       "name": "state_review_resolve",
-      "description": "Use proceed with a reason to execute the unchanged action once, or cancel to discard it. In main, when the receipt allows a rewrite, call the same sending tool in the very next response changing only text. This replaces the staged message and triggers a fresh review without cancel. For other changes, cancel first. Ending the turn discards pending actions. Skipped calls are never replayed.",
+      "description": "Execute a staged action unchanged once. Explain why it should go ahead despite the flagged constraints. For a revision or a different action, call the desired tool directly in a later response. Reads keep the pending action. Ending the turn discards it.",
       "parameters": {
         "type": "object",
+        "additionalProperties": false,
         "properties": {
           "id": {
-            "type": "string"
-          },
-          "decision": {
             "type": "string",
-            "enum": [
-              "cancel",
-              "proceed"
-            ]
+            "description": "Staged ID from the STATE review receipt."
           },
           "reason": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1,
+            "description": "Why the original action should go ahead despite the flagged constraints."
           }
         },
         "required": [
           "id",
-          "decision"
+          "reason"
         ]
       },
       "tags": [

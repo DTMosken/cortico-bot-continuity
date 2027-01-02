@@ -209,7 +209,7 @@ export class Dream {
           const signals = this.d.cfg.cognition?.stateReview?.enabled ? this.materials.reviewSignals(item.id) : null;
           const images = unreadImages.find(entry => entry.id === item.id)?.images;
           return { ...item, ...(images?.length ? { unreadImages: images } : {}),
-            ...(signals && (signals.staged || signals.proceed || signals.cancel) ? { stateReview: signals } : {}) };
+            ...(signals && (signals.staged || signals.overrides) ? { stateReview: signals } : {}) };
         }) });
     }
     const start = Number(args.start ?? 0), maxChars = Number(args.maxChars ?? 8000);
